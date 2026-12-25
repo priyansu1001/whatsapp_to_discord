@@ -1,4 +1,6 @@
 /target
+guide.md
+refer.md
 .env
 data/
 *.db
