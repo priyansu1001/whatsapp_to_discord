@@ -58,7 +58,11 @@ impl EventHandler for DiscordHandler {
             return;
         }
         // The message must live in a thread that maps to a WhatsApp chat.
-        if self.state.get_chat_by_thread(msg.channel_id.get()).is_none() {
+        if self
+            .state
+            .get_chat_by_thread(msg.channel_id.get())
+            .is_none()
+        {
             return;
         }
 
@@ -142,7 +146,11 @@ async fn run_startup_checks(ctx: &Context, ready: &Ready, state: &Arc<BridgeStat
             WEBHOOK_NAME,
             w.id,
             channel_id,
-            if w.token.is_some() { "present" } else { "missing" }
+            if w.token.is_some() {
+                "present"
+            } else {
+                "missing"
+            }
         ),
         Err(e) => log::error!(
             "Webhook setup failed: {e:#}. Check MANAGE_WEBHOOKS permission and channel access."
@@ -206,7 +214,12 @@ pub async fn ensure_webhook(state: &BridgeState, http: &Http) -> Result<Webhook>
 
     let webhook = match reusable {
         Some(w) => {
-            log::info!("Reusing webhook '{}' ({}) in channel {}", WEBHOOK_NAME, w.id, channel_id);
+            log::info!(
+                "Reusing webhook '{}' ({}) in channel {}",
+                WEBHOOK_NAME,
+                w.id,
+                channel_id
+            );
             w
         }
         None => {
@@ -214,7 +227,12 @@ pub async fn ensure_webhook(state: &BridgeState, http: &Http) -> Result<Webhook>
                 .create_webhook(http, CreateWebhook::new(WEBHOOK_NAME))
                 .await
                 .with_context(|| format!("creating webhook in channel {channel_id}"))?;
-            log::info!("Created webhook '{}' ({}) in channel {}", WEBHOOK_NAME, w.id, channel_id);
+            log::info!(
+                "Created webhook '{}' ({}) in channel {}",
+                WEBHOOK_NAME,
+                w.id,
+                channel_id
+            );
             w
         }
     };

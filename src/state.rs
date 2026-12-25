@@ -4,7 +4,7 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params};
 use serenity::model::webhook::Webhook;
 
 use crate::config::Config;
@@ -54,12 +54,9 @@ pub struct ChatRow {
 
 #[derive(Debug, Clone)]
 pub struct MessageRow {
-    pub discord_message_id: String,
-    pub wa_message_id: String,
     pub chat_jid: String,
     pub direction: String,
     pub quote_blob: Option<Vec<u8>>,
-    pub created_at: i64,
 }
 
 struct AvatarEntry {
@@ -171,26 +168,6 @@ impl BridgeState {
         Ok(())
     }
 
-    pub fn update_chat_thread(&self, jid: &str, thread_id: u64) -> Result<()> {
-        let conn = self.db();
-        conn.execute(
-            "UPDATE chats SET thread_id = ?2, updated_at = ?3 WHERE jid = ?1",
-            params![jid, thread_id.to_string(), now_unix()],
-        )
-        .context("update chat thread_id")?;
-        Ok(())
-    }
-
-    pub fn update_chat_avatar(&self, jid: &str, avatar_url: Option<&str>) -> Result<()> {
-        let conn = self.db();
-        conn.execute(
-            "UPDATE chats SET avatar_url = ?2, updated_at = ?3 WHERE jid = ?1",
-            params![jid, avatar_url, now_unix()],
-        )
-        .context("update chat avatar")?;
-        Ok(())
-    }
-
     pub fn update_chat_name(&self, jid: &str, name: &str) -> Result<()> {
         let conn = self.db();
         conn.execute(
@@ -215,7 +192,7 @@ impl BridgeState {
         let conn = self.db();
         let res = conn
             .query_row(
-                "SELECT discord_message_id, wa_message_id, chat_jid, direction, quote_blob, created_at FROM messages WHERE discord_message_id = ?1",
+                "SELECT chat_jid, direction, quote_blob FROM messages WHERE discord_message_id = ?1",
                 params![discord_message_id],
                 row_to_message,
             )
@@ -234,7 +211,7 @@ impl BridgeState {
         let conn = self.db();
         let res = conn
             .query_row(
-                "SELECT discord_message_id, wa_message_id, chat_jid, direction, quote_blob, created_at FROM messages WHERE wa_message_id = ?1 ORDER BY created_at DESC LIMIT 1",
+                "SELECT chat_jid, direction, quote_blob FROM messages WHERE wa_message_id = ?1 ORDER BY created_at DESC LIMIT 1",
                 params![wa_message_id],
                 row_to_message,
             )
@@ -298,7 +275,10 @@ impl BridgeState {
 
     /// Register a WhatsApp message ID that the bridge is about to send.
     pub fn expect_echo(&self, wa_message_id: &str) {
-        let mut map = self.expected_echoes.lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = self
+            .expected_echoes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         map.retain(|_, at| now.duration_since(*at) < ECHO_TTL);
         map.insert(wa_message_id.to_string(), now);
@@ -306,7 +286,10 @@ impl BridgeState {
 
     /// If `wa_message_id` is one of our pending outbound sends, consume and return true.
     pub fn take_expected_echo(&self, wa_message_id: &str) -> bool {
-        let mut map = self.expected_echoes.lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = self
+            .expected_echoes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         match map.remove(wa_message_id) {
             Some(at) => Instant::now().duration_since(at) < ECHO_TTL,
             None => false,
@@ -329,7 +312,11 @@ impl BridgeState {
 
     pub fn avatar_put(&self, key: &str, url: Option<String>) {
         let mut cache = self.avatars.lock().unwrap_or_else(|e| e.into_inner());
-        let ttl = if url.is_some() { AVATAR_OK_TTL } else { AVATAR_MISS_TTL };
+        let ttl = if url.is_some() {
+            AVATAR_OK_TTL
+        } else {
+            AVATAR_MISS_TTL
+        };
         if cache.len() > 2000 {
             let now = Instant::now();
             cache.retain(|_, e| now < e.expires_at);
@@ -365,12 +352,9 @@ impl BridgeState {
 
 fn row_to_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<MessageRow> {
     Ok(MessageRow {
-        discord_message_id: row.get(0)?,
-        wa_message_id: row.get(1)?,
-        chat_jid: row.get(2)?,
-        direction: row.get(3)?,
-        quote_blob: row.get(4)?,
-        created_at: row.get(5)?,
+        chat_jid: row.get(0)?,
+        direction: row.get(1)?,
+        quote_blob: row.get(2)?,
     })
 }
 
@@ -394,4 +378,84 @@ fn row_to_chat(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatRow> {
         avatar_url: row.get(4)?,
         updated_at: row.get(5)?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serenity::model::id::{ChannelId, UserId};
+
+    fn temp_state(tag: &str) -> (BridgeState, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "wa-bridge-state-{}-{}-{}",
+            tag,
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cfg = Config {
+            discord_token: "test".to_string(),
+            discord_channel_id: ChannelId::new(1),
+            owner_discord_id: UserId::new(2),
+            whatsapp_db_path: dir.join("wa.db"),
+            bridge_db_path: dir.join("bridge.db"),
+            any_message_in_thread: false,
+            max_upload_bytes: 8 * 1024 * 1024,
+        };
+        (BridgeState::open(cfg).unwrap(), dir)
+    }
+
+    #[test]
+    fn chats_messages_and_dedupe_roundtrip() {
+        let (state, dir) = temp_state("roundtrip");
+        let jid = "15551234567@s.whatsapp.net";
+
+        state
+            .upsert_chat(&ChatRow {
+                jid: jid.to_string(),
+                thread_id: 555,
+                name: "Alice".to_string(),
+                is_group: false,
+                avatar_url: None,
+                updated_at: 1,
+            })
+            .unwrap();
+        assert_eq!(state.get_chat_by_jid(jid).unwrap().thread_id, 555);
+        assert_eq!(state.get_chat_by_thread(555).unwrap().jid, jid);
+
+        state.update_chat_name(jid, "Alice Smith").unwrap();
+        assert_eq!(state.get_chat_by_jid(jid).unwrap().name, "Alice Smith");
+
+        state
+            .record_message("d-out", "w-out", jid, "out", Some(&[1, 2, 3]))
+            .unwrap();
+        let row = state.get_message("d-out").unwrap();
+        assert_eq!(row.chat_jid, jid);
+        assert_eq!(row.quote_blob.as_deref(), Some(&[1, 2, 3][..]));
+        assert!(state.is_outbound_wa_message("w-out"));
+
+        state
+            .record_message("d-in", "w-in", jid, "in", None)
+            .unwrap();
+        assert!(!state.is_outbound_wa_message("w-in"));
+        assert_eq!(state.get_message_by_wa_id("w-in").unwrap().direction, "in");
+        assert!(state.get_message("missing").is_none());
+
+        assert!(!state.take_expected_echo("echo-1"));
+        state.expect_echo("echo-1");
+        assert!(state.take_expected_echo("echo-1"));
+        assert!(!state.take_expected_echo("echo-1"));
+
+        state.remember_push_name(jid, " Alice ");
+        assert_eq!(state.get_push_name(jid).as_deref(), Some("Alice"));
+        assert!(state.get_push_name("unknown").is_none());
+
+        state.delete_chat(jid).unwrap();
+        assert!(state.get_chat_by_jid(jid).is_none());
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

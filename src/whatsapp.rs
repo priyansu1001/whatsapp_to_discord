@@ -5,15 +5,15 @@ use std::time::Duration;
 use anyhow::{Context as _, Result};
 use qrcode::render::unicode;
 use tokio::sync::{mpsc, oneshot};
+use whatsapp_rust::UploadOptions;
 use whatsapp_rust::download::MediaType;
 use whatsapp_rust::media::{
-    audio_message, document_message, image_message, video_message, AudioOptions, DocumentOptions,
-    ImageOptions, VideoOptions,
+    AudioOptions, DocumentOptions, ImageOptions, VideoOptions, audio_message, document_message,
+    image_message, video_message,
 };
-use whatsapp_rust::wacore_binary::JidExt;
 use whatsapp_rust::prelude::*;
 use whatsapp_rust::proto_helpers::build_quote_context_with_info;
-use whatsapp_rust::UploadOptions;
+use whatsapp_rust::wacore_binary::JidExt;
 
 use crate::state::BridgeState;
 
@@ -68,6 +68,16 @@ pub async fn spawn_bot(
     wa_tx: mpsc::Sender<WaInbound>,
 ) -> Result<BotHandle> {
     let db_path = state.cfg.whatsapp_db_path.to_string_lossy().to_string();
+    if let Some(parent) = state.cfg.whatsapp_db_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).with_context(|| {
+                format!(
+                    "creating directory for WhatsApp session store {}",
+                    parent.display()
+                )
+            })?;
+        }
+    }
     let store = SqliteStore::open(&db_path)
         .await
         .with_context(|| format!("opening WhatsApp session store {db_path}"))?;
@@ -245,7 +255,10 @@ pub async fn run_send_worker(
         let chat_label = chat_jid.to_string();
         match send_outbound(&client, &state, chat_jid, text, attachments, quote).await {
             Ok(sent) => {
-                log::info!("-> WhatsApp [{chat_label}] sent message {}", sent.wa_message_id);
+                log::info!(
+                    "-> WhatsApp [{chat_label}] sent message {}",
+                    sent.wa_message_id
+                );
                 let _ = reply_tx.send(Ok(sent));
             }
             Err(e) => {
@@ -287,7 +300,9 @@ fn build_media_message(
             video_message(upload, opts)
         }
         OutAttachmentKind::Audio => {
-            let mut opts = AudioOptions::default().with_mimetype(mimetype).with_ptt(false);
+            let mut opts = AudioOptions::default()
+                .with_mimetype(mimetype)
+                .with_ptt(false);
             if let Some(ctx) = context {
                 opts = opts.with_context_info(ctx);
             }
@@ -316,9 +331,7 @@ async fn send_outbound(
     attachments: Vec<OutAttachment>,
     mut quote: Option<wa::ContextInfo>,
 ) -> Result<WaSent, String> {
-    let text = text
-        .map(|t| t.trim().to_string())
-        .filter(|t| !t.is_empty());
+    let text = text.map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
 
     let mut messages: Vec<wa::Message> = Vec::new();
 
@@ -403,10 +416,10 @@ async fn send_outbound(
         pending.push((id, msg));
     }
 
-    let mut first_sent: Option<(String, wa::Message)> = None;
+    let mut first_sent: Option<(String, Arc<wa::Message>)> = None;
     let mut iter = pending.into_iter();
     while let Some((id, msg)) = iter.next() {
-        let request = SendRequest::new(&chat_jid, msg.clone())
+        let request = SendRequest::new(&chat_jid, msg)
             .with_options(SendOptions::default().with_message_id(id.clone()));
         match client.send(request).await {
             Ok(result) => {
@@ -418,7 +431,7 @@ async fn send_outbound(
                 }
                 log::debug!("WhatsApp ack for {}: message id {}", chat_jid, sent_id);
                 if first_sent.is_none() {
-                    first_sent = Some((sent_id, msg));
+                    first_sent = Some((sent_id, result.message));
                 }
             }
             Err(e) => {
@@ -435,7 +448,7 @@ async fn send_outbound(
     let (wa_message_id, first_msg) = first_sent.ok_or_else(|| "nothing was sent".to_string())?;
 
     // Persist a reusable quote context for replies to this bridge-sent message.
-    let quote_blob = client.pn().map(|self_jid| {
+    let quote_blob = client.pn().or_else(|| client.lid()).map(|self_jid| {
         let ci = build_quote_context_with_info(
             wa_message_id.as_str(),
             &self_jid,

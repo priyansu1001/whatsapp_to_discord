@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use serenity::all::{Attachment, Http, Message, ReactionType};
 use tokio::sync::{mpsc, oneshot};
-use whatsapp_rust::prelude::{wa, Jid};
+use whatsapp_rust::prelude::{Jid, wa};
 use whatsapp_rust::waproto::protobuf::Message as ProtoMessage;
 
 use crate::format;
@@ -163,10 +163,7 @@ fn too_large_message(name: &str, size: Option<u64>) -> String {
 
 /// Stream a Discord attachment into memory, enforcing the 100 MiB hard cap
 /// even if the declared size is missing or wrong.
-async fn download_attachment(
-    http: &reqwest::Client,
-    att: &Attachment,
-) -> Result<Vec<u8>, String> {
+async fn download_attachment(http: &reqwest::Client, att: &Attachment) -> Result<Vec<u8>, String> {
     let name = att.filename.as_str();
     let declared = att.size as u64;
     if declared > DOCUMENT_LIMIT {
@@ -295,7 +292,10 @@ pub async fn handle_owner_message(
         let client = match reqwest::Client::builder()
             .connect_timeout(CONNECT_TIMEOUT)
             .timeout(DOWNLOAD_TIMEOUT)
-            .user_agent(concat!("whatsapp-discord-bridge/", env!("CARGO_PKG_VERSION")))
+            .user_agent(concat!(
+                "whatsapp-discord-bridge/",
+                env!("CARGO_PKG_VERSION")
+            ))
             .build()
         {
             Ok(c) => c,
@@ -321,7 +321,10 @@ pub async fn handle_owner_message(
                 }
             };
             if data.is_empty() {
-                let note = format!("attachment '{}' is empty", format::sanitize_filename(&att.filename, "attachment"));
+                let note = format!(
+                    "attachment '{}' is empty",
+                    format::sanitize_filename(&att.filename, "attachment")
+                );
                 log::warn!(
                     "Discord -> WhatsApp [{}] rejected Discord message {}: {note}",
                     target.chat_jid_str,
@@ -335,10 +338,8 @@ pub async fn handle_owner_message(
             let size = data.len() as u64;
             let kind = choose_kind(&mime, size);
             let fallback = format!("attachment.{}", format::ext_from_mime(Some(&mime), "bin"));
-            let filename = format::clamp_filename(
-                &format::sanitize_filename(&att.filename, &fallback),
-                120,
-            );
+            let filename =
+                format::clamp_filename(&format::sanitize_filename(&att.filename, &fallback), 120);
             log::debug!(
                 "Discord attachment {} ({}, {} bytes) -> {:?}",
                 att.filename,
@@ -412,5 +413,58 @@ pub async fn handle_owner_message(
             fail(http.as_ref(), &msg, &note).await;
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MIB: u64 = 1024 * 1024;
+
+    #[test]
+    fn attachment_kind_boundaries() {
+        assert_eq!(choose_kind("image/jpeg", 5 * MIB), OutAttachmentKind::Image);
+        assert_eq!(
+            choose_kind("image/jpeg", 5 * MIB + 1),
+            OutAttachmentKind::Document
+        );
+        assert_eq!(choose_kind("video/mp4", 16 * MIB), OutAttachmentKind::Video);
+        assert_eq!(
+            choose_kind("video/mp4", 16 * MIB + 1),
+            OutAttachmentKind::Document
+        );
+        assert_eq!(
+            choose_kind("audio/ogg; codecs=opus", 1 * MIB),
+            OutAttachmentKind::Audio
+        );
+        assert_eq!(
+            choose_kind("audio/mpeg", 16 * MIB + 1),
+            OutAttachmentKind::Document
+        );
+        assert_eq!(
+            choose_kind("application/pdf", 1 * MIB),
+            OutAttachmentKind::Document
+        );
+        assert_eq!(guess_mime_from_filename("voice.OGG"), Some("audio/ogg"));
+        assert_eq!(guess_mime_from_filename("archive.unknown"), None);
+    }
+
+    #[test]
+    fn quote_context_roundtrip() {
+        assert!(decode_quote(None).is_none());
+        assert!(decode_quote(Some(&[0x0A, 0x05, 0x01])).is_none());
+        let mut ctx = wa::ContextInfo::default();
+        ctx.stanza_id = Some("wa-123".to_string());
+        let decoded = decode_quote(Some(&ctx.encode_to_vec())).unwrap();
+        assert_eq!(decoded.stanza_id.as_deref(), Some("wa-123"));
+    }
+
+    #[test]
+    fn oversize_note_stays_short() {
+        let note = too_large_message("big.mov", Some(150 * MIB));
+        assert!(note.contains("150.0 MB"));
+        assert!(note.contains("100.0 MB"));
+        assert!(too_large_message("big.mov", None).contains("exceeds"));
     }
 }

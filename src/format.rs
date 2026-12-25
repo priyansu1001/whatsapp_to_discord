@@ -49,7 +49,9 @@ pub fn sanitize_thread_name(raw: &str, fallback: &str) -> String {
     let mut name = clean(raw);
     name = truncate_chars(&name, THREAD_NAME_MAX).trim().to_string();
     if name.is_empty() {
-        name = truncate_chars(&clean(fallback), THREAD_NAME_MAX).trim().to_string();
+        name = truncate_chars(&clean(fallback), THREAD_NAME_MAX)
+            .trim()
+            .to_string();
     }
     if name.is_empty() {
         name = FALLBACK_THREAD_NAME.to_string();
@@ -94,14 +96,22 @@ fn break_word_ci(haystack: &str, needle: &str) -> String {
     let mut last = 0usize;
     while i + ndl.len() <= hay.len() {
         if hay[i..i + ndl.len()].eq_ignore_ascii_case(ndl) {
-            let first = haystack[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+            let first = haystack[i..]
+                .chars()
+                .next()
+                .map(|c| c.len_utf8())
+                .unwrap_or(1);
             out.push_str(&haystack[last..i + first]);
             out.push('\u{200B}');
             out.push_str(&haystack[i + first..i + ndl.len()]);
             i += ndl.len();
             last = i;
         } else {
-            let step = haystack[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+            let step = haystack[i..]
+                .chars()
+                .next()
+                .map(|c| c.len_utf8())
+                .unwrap_or(1);
             i += step;
         }
     }
@@ -236,7 +246,12 @@ pub fn ext_from_mime(mime: Option<&str>, fallback: &'static str) -> &'static str
     let Some(mime) = mime else {
         return fallback;
     };
-    let essence = mime.split(';').next().unwrap_or(mime).trim().to_ascii_lowercase();
+    let essence = mime
+        .split(';')
+        .next()
+        .unwrap_or(mime)
+        .trim()
+        .to_ascii_lowercase();
     match essence.as_str() {
         "image/jpeg" | "image/jpg" => "jpg",
         "image/png" => "png",
@@ -334,7 +349,11 @@ mod tests {
             assert!(c.chars().count() <= 100);
         }
         assert_eq!(
-            chunks.iter().map(|c| c.as_str()).collect::<Vec<_>>().join(" "),
+            chunks
+                .iter()
+                .map(|c| c.as_str())
+                .collect::<Vec<_>>()
+                .join(" "),
             text.trim()
         );
 
@@ -343,7 +362,10 @@ mod tests {
         assert_eq!(chunks.len(), 3);
         assert_eq!(chunks.concat(), long_word);
 
-        let lines = (0..200).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
+        let lines = (0..200)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
         let chunks = chunk_text(&lines, 50);
         for c in &chunks {
             assert!(c.chars().count() <= 50);
@@ -371,6 +393,9 @@ mod tests {
         assert_eq!(sanitize_filename("", "file.bin"), "file.bin");
         assert_eq!(clamp_filename("abcdefghij.txt", 10), "abcdef.txt");
         assert_eq!(clamp_filename("short.txt", 30), "short.txt");
-        assert_eq!(clamp_filename("averyveryverylongname", 8).chars().count(), 8);
+        assert_eq!(
+            clamp_filename("averyveryverylongname", 8).chars().count(),
+            8
+        );
     }
 }

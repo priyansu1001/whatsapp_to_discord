@@ -27,10 +27,7 @@ async fn main() -> Result<()> {
     log::debug!("{cfg:?}");
 
     let state = Arc::new(BridgeState::open(cfg).context("opening bridge state")?);
-    log::info!(
-        "bridge DB ready: {}",
-        state.cfg.bridge_db_path.display()
-    );
+    log::info!("bridge DB ready: {}", state.cfg.bridge_db_path.display());
 
     // WA -> Discord (single consumer preserves message order).
     let (wa_in_tx, wa_in_rx) = mpsc::channel::<WaInbound>(256);
@@ -48,11 +45,7 @@ async fn main() -> Result<()> {
         .get_current_user()
         .await
         .context("validating DISCORD_TOKEN with Discord")?;
-    log::info!(
-        "Discord bot token OK: {} ({})",
-        bot_user.name,
-        bot_user.id
-    );
+    log::info!("Discord bot token OK: {} ({})", bot_user.name, bot_user.id);
     let http: Arc<Http> = discord_client.http.clone();
     let shard_manager = discord_client.shard_manager.clone();
 

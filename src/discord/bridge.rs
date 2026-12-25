@@ -5,14 +5,14 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
 use serenity::all::{
-    AutoArchiveDuration, Channel, ChannelId, ChannelType, CreateAllowedMentions,
-    CreateAttachment, CreateThread, EditThread, ExecuteWebhook, Http,
+    AutoArchiveDuration, Channel, ChannelId, ChannelType, CreateAllowedMentions, CreateAttachment,
+    CreateThread, EditThread, ExecuteWebhook, Http,
 };
 use tokio::sync::mpsc;
 use whatsapp_rust::download::{
     ClientDownloadError, DownloadLimits, DownloadPolicyError, Downloadable,
 };
-use whatsapp_rust::prelude::{wa, Client as WaClient, Jid, MessageExt, MessageInfo};
+use whatsapp_rust::prelude::{Client as WaClient, Jid, MessageExt, MessageInfo, wa};
 use whatsapp_rust::wacore_binary::JidExt;
 use whatsapp_rust::{
     ProfilePictureLookup, ProfilePictureRequest, ProfilePictureTarget, ProfilePictureType,
@@ -20,7 +20,7 @@ use whatsapp_rust::{
 
 use crate::discord::{discord_error_code, ensure_webhook};
 use crate::format;
-use crate::state::{now_unix, BridgeState, ChatRow};
+use crate::state::{BridgeState, ChatRow, now_unix};
 use crate::whatsapp::WaInbound;
 
 const GROUP_SUBJECT_TIMEOUT: Duration = Duration::from_secs(8);
@@ -280,9 +280,7 @@ async fn desired_chat_name(
                 return subject;
             }
         }
-        return old
-            .unwrap_or(format::FALLBACK_THREAD_NAME)
-            .to_string();
+        return old.unwrap_or(format::FALLBACK_THREAD_NAME).to_string();
     }
 
     // Direct chat: contact push name > existing name > formatted phone number.
@@ -399,10 +397,8 @@ async fn ensure_thread(
                                     thread_id
                                 );
                                 let _ = state.delete_chat(&jid_str);
-                                return create_thread(
-                                    state, http, &jid_str, &new_name, is_group,
-                                )
-                                .await;
+                                return create_thread(state, http, &jid_str, &new_name, is_group)
+                                    .await;
                             }
                             log::warn!("Failed to unarchive thread {}: {e}", thread_id);
                         }
@@ -430,7 +426,11 @@ async fn ensure_thread(
                             chat_name = new_name;
                         }
                         Err(e) => {
-                            log::warn!("Failed to rename thread {} to '{}': {e}", thread_id, new_name);
+                            log::warn!(
+                                "Failed to rename thread {} to '{}': {e}",
+                                thread_id,
+                                new_name
+                            );
                         }
                     }
                 }
@@ -498,7 +498,12 @@ fn quoted_excerpt(quoted: &wa::Message) -> String {
     } else if base.audio_message.is_set() {
         "[audio]".to_string()
     } else if let Some(doc) = base.document_message.as_option() {
-        match doc.file_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        match doc
+            .file_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             Some(name) => format!("[document: {name}]"),
             None => "[document]".to_string(),
         }
@@ -560,7 +565,12 @@ fn resolve_quote_sender(
     }
 
     // No participant: try to recognise the quoted message among ones we bridged.
-    if let Some(sid) = cx.stanza_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(sid) = cx
+        .stanza_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         if let Some(row) = state.get_message_by_wa_id(sid) {
             if row.direction == "out" || row.direction == "self" {
                 return "You".to_string();
@@ -583,22 +593,25 @@ fn resolve_quote_sender(
 // Avatars
 // ---------------------------------------------------------------------------
 
-async fn lookup_avatar(state: &Arc<BridgeState>, client: &Arc<WaClient>, jid: &Jid) -> Option<String> {
-    let key = format!("contact:{}", jid.to_non_ad());
+async fn lookup_avatar(
+    state: &Arc<BridgeState>,
+    client: &Arc<WaClient>,
+    jid: &Jid,
+) -> Option<String> {
+    let query_jid = jid.to_non_ad();
+    let key = format!("contact:{query_jid}");
     if let Some(cached) = state.avatar_get(&key) {
         return cached;
     }
 
-    let request =
-        ProfilePictureRequest::new(ProfilePictureTarget::Contact(jid), ProfilePictureType::Preview);
+    let request = ProfilePictureRequest::new(
+        ProfilePictureTarget::Contact(&query_jid),
+        ProfilePictureType::Preview,
+    );
     let url = match tokio::time::timeout(AVATAR_TIMEOUT, client.pictures().lookup(request)).await {
         Ok(Ok(ProfilePictureLookup::Found(pic))) => {
             let url = pic.url.trim().to_string();
-            if url.is_empty() {
-                None
-            } else {
-                Some(url)
-            }
+            if url.is_empty() { None } else { Some(url) }
         }
         Ok(Ok(_)) => {
             log::debug!("no profile picture available for {jid}");
@@ -679,12 +692,10 @@ async fn render_media(
                 *attachment = Some((data, filename));
             }
         }
-        Err(ClientDownloadError::ResourcePolicy(
-            DownloadPolicyError::LimitExceeded { .. },
-        ))
-        | Err(ClientDownloadError::ResourcePolicy(
-            DownloadPolicyError::MemoryBudgetExceeded { .. },
-        )) => {
+        Err(ClientDownloadError::ResourcePolicy(DownloadPolicyError::LimitExceeded { .. }))
+        | Err(ClientDownloadError::ResourcePolicy(DownloadPolicyError::MemoryBudgetExceeded {
+            ..
+        })) => {
             log::info!(
                 "{} media from {} exceeded the {} byte download limit; posting placeholder",
                 kind.label(),
@@ -893,9 +904,12 @@ async fn handle_inbound(
     let username = format::sanitize_username(&raw_username);
 
     let avatar_jid = if from_me {
-        self_pn.clone()
+        self_pn.clone().or_else(|| self_lid.clone())
     } else if sender.is_lid() {
-        info.source.sender_alt.clone().or_else(|| Some(sender.clone()))
+        info.source
+            .sender_alt
+            .clone()
+            .or_else(|| Some(sender.clone()))
     } else {
         Some(sender.clone())
     };
@@ -1010,4 +1024,272 @@ async fn handle_inbound(
         username
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use whatsapp_rust::waproto::protobuf::MessageField;
+
+    use crate::config::Config;
+
+    #[test]
+    fn outgoing_splits_chunks_and_keeps_attachment_on_first() {
+        let file = Some((vec![7u8, 8, 9], "photo.jpg".to_string()));
+        let body = "word ".repeat(600);
+        let prefix = format::quote_line("Bob", "hi @everyone");
+        assert!(prefix.contains("@\u{200B}everyone"));
+        let out = build_outgoing(Some(prefix.clone()), body, file);
+        assert!(out.len() > 1);
+        for m in &out {
+            assert!(m.content.chars().count() <= format::CHUNK_MAX);
+        }
+        assert!(out[0].content.starts_with(&format!("{prefix}\n\n")));
+        assert!(out[0].file.is_some());
+        assert!(out[1..].iter().all(|m| m.file.is_none()));
+
+        let one = build_outgoing(None, "  ".to_string(), Some((vec![1], "a.bin".to_string())));
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].content, "");
+        assert!(one[0].file.is_some());
+
+        assert!(build_outgoing(None, "   ".to_string(), None).is_empty());
+    }
+
+    #[test]
+    fn payload_classification_and_placeholders() {
+        let mut msg = wa::Message::default();
+        msg.conversation = Some("hello".to_string());
+        assert!(matches!(
+            classify_payload(&msg),
+            Payload::Text(Some("hello"))
+        ));
+
+        let mut msg = wa::Message::default();
+        msg.location_message = MessageField::some(wa::message::LocationMessage::default());
+        assert!(matches!(
+            classify_payload(&msg),
+            Payload::Placeholder("[location]")
+        ));
+
+        let mut msg = wa::Message::default();
+        msg.image_message = MessageField::some(wa::message::ImageMessage::default());
+        msg.image_message.as_option_mut().unwrap().caption = Some("cap".to_string());
+        match classify_payload(&msg) {
+            Payload::Media(m) => {
+                assert_eq!(m.kind, MediaKind::Image);
+                assert_eq!(m.caption, Some("cap"));
+                assert_eq!(media_attachment_filename(&m), "image.jpg");
+                assert!(m.file_length.is_none());
+            }
+            _ => panic!("expected image media payload"),
+        }
+
+        let mut msg = wa::Message::default();
+        msg.reaction_message = MessageField::some(wa::message::ReactionMessage::default());
+        assert!(matches!(classify_payload(&msg), Payload::Empty));
+    }
+
+    #[test]
+    fn weak_thread_names_detected() {
+        let chat: Jid = "15551234567@s.whatsapp.net".parse().unwrap();
+        assert!(is_weak_name("", &chat));
+        assert!(is_weak_name(format::FALLBACK_THREAD_NAME, &chat));
+        assert!(is_weak_name(&format::format_jid(&chat), &chat));
+        assert_eq!(format::format_jid(&chat), "+15551234567");
+        assert!(!is_weak_name("Alice", &chat));
+    }
+
+    fn temp_state(tag: &str) -> (BridgeState, std::path::PathBuf) {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        use serenity::all::{ChannelId, UserId};
+
+        let dir = std::env::temp_dir().join(format!(
+            "wa-bridge-quote-{}-{}-{}",
+            tag,
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cfg = Config {
+            discord_token: "test".to_string(),
+            discord_channel_id: ChannelId::new(1),
+            owner_discord_id: UserId::new(2),
+            whatsapp_db_path: dir.join("wa.db"),
+            bridge_db_path: dir.join("bridge.db"),
+            any_message_in_thread: false,
+            max_upload_bytes: 8 * 1024 * 1024,
+        };
+        (BridgeState::open(cfg).unwrap(), dir)
+    }
+
+    #[test]
+    fn quoted_message_sender_attribution() {
+        let (state, dir) = temp_state("sender");
+        let self_pn: Jid = "15550000001@s.whatsapp.net".parse().unwrap();
+        let self_lid: Jid = "999900000001@lid".parse().unwrap();
+        let alice: Jid = "15550000002@s.whatsapp.net".parse().unwrap();
+        let alice_lid: Jid = "999900000002@lid".parse().unwrap();
+        let bob: Jid = "15550000003@s.whatsapp.net".parse().unwrap();
+        let carol: Jid = "15550000004@s.whatsapp.net".parse().unwrap();
+
+        let mut info = MessageInfo::default();
+        info.source.sender = alice.clone();
+        info.source.sender_alt = Some(alice_lid.clone());
+
+        let mut cx = wa::ContextInfo::default();
+
+        // Quoted author is us, addressed by PN or LID.
+        cx.participant = Some(self_pn.to_string());
+        assert_eq!(
+            resolve_quote_sender(
+                &state,
+                &cx,
+                &info,
+                Some(&self_pn),
+                Some(&self_lid),
+                "Alice",
+                false,
+                "Alice"
+            ),
+            "You"
+        );
+        cx.participant = Some(self_lid.to_string());
+        assert_eq!(
+            resolve_quote_sender(
+                &state,
+                &cx,
+                &info,
+                Some(&self_pn),
+                Some(&self_lid),
+                "Alice",
+                false,
+                "Alice"
+            ),
+            "You"
+        );
+
+        // Quoting the current sender's own message uses their current push name.
+        cx.participant = Some(alice_lid.to_string());
+        assert_eq!(
+            resolve_quote_sender(
+                &state,
+                &cx,
+                &info,
+                Some(&self_pn),
+                Some(&self_lid),
+                "Group",
+                true,
+                "Alice"
+            ),
+            "Alice"
+        );
+
+        // Another participant resolves through the push-name cache.
+        state.remember_push_name(&bob.to_string(), "Bob");
+        cx.participant = Some(bob.to_string());
+        assert_eq!(
+            resolve_quote_sender(
+                &state,
+                &cx,
+                &info,
+                Some(&self_pn),
+                Some(&self_lid),
+                "Group",
+                true,
+                "Alice"
+            ),
+            "Bob"
+        );
+
+        // Unknown participant in a group falls back to the formatted number.
+        cx.participant = Some(carol.to_string());
+        assert_eq!(
+            resolve_quote_sender(
+                &state,
+                &cx,
+                &info,
+                Some(&self_pn),
+                Some(&self_lid),
+                "Group",
+                true,
+                "Alice"
+            ),
+            "+15550000004"
+        );
+
+        // No participant in a DM: the chat name is the only possible author.
+        cx.participant = None;
+        assert_eq!(
+            resolve_quote_sender(
+                &state,
+                &cx,
+                &info,
+                Some(&self_pn),
+                Some(&self_lid),
+                "Alice",
+                false,
+                "Alice"
+            ),
+            "Alice"
+        );
+
+        // No participant: fall back to the stored direction of the quoted message.
+        cx.stanza_id = Some("wa-self".to_string());
+        state
+            .record_message("d-self", "wa-self", &alice.to_string(), "self", None)
+            .unwrap();
+        assert_eq!(
+            resolve_quote_sender(
+                &state,
+                &cx,
+                &info,
+                Some(&self_pn),
+                Some(&self_lid),
+                "Group",
+                true,
+                "Alice"
+            ),
+            "You"
+        );
+
+        cx.stanza_id = Some("wa-in".to_string());
+        state
+            .record_message("d-in", "wa-in", &alice.to_string(), "in", None)
+            .unwrap();
+        assert_eq!(
+            resolve_quote_sender(
+                &state,
+                &cx,
+                &info,
+                Some(&self_pn),
+                Some(&self_lid),
+                "Group",
+                true,
+                "Alice"
+            ),
+            "Unknown"
+        );
+
+        cx.stanza_id = Some("wa-missing".to_string());
+        assert_eq!(
+            resolve_quote_sender(
+                &state,
+                &cx,
+                &info,
+                Some(&self_pn),
+                Some(&self_lid),
+                "Group",
+                true,
+                "Alice"
+            ),
+            "Unknown"
+        );
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
