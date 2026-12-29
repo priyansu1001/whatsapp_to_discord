@@ -24,3 +24,7 @@ https://cdn.discordapp.com/attachments/1319356387666559020/1563932493655179366/f
 instead of gif loading (embedding) only link is showing
 
 - and after sending a message and editing it in discord it doesnt edit in whatsapp
+
+- profile pic what the whatsapp's bridge uses to get? in discord the pic showing is different than the one showing in whatsapp
+
+- animated emoji from discord doesnt go to whatsapp, but static images do go (custom ones)[Image 1] [Image 2]  even though tick is showing

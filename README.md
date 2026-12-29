@@ -35,6 +35,10 @@ a channel webhook do the mirroring. No Discord client plugin is needed: Sunbird
 - Media is attached to the Discord message: images, videos, audio/voice notes
   (`.ogg`), documents (original filename) and stickers (as `.webp`). Captions
   become the message content.
+- HD photos and videos from WhatsApp arrive as a standard-quality copy plus an
+  HD copy. The bridge posts the standard copy first, then uploads the HD copy
+  at full quality and deletes the standard post after HD succeeds. If HD
+  download or upload fails, the standard post stays.
 - Placeholders are posted for things the bridge does not download:
   `[media too large: …]`, `[media unavailable]`, `[location]`, `[contact card]`,
   `[poll]`.
@@ -53,9 +57,23 @@ a channel webhook do the mirroring. No Discord client plugin is needed: Sunbird
   as a real WhatsApp quoted reply to the original message.
 - With `ANY_MESSAGE_IN_THREAD=true`, any plain message you post in a bridged
   thread is also sent to that chat (unquoted).
-- Discord replies can include text and attachments: images ≤ 5 MiB, videos and
-  audio ≤ 16 MiB, anything else (or larger) as a document ≤ 100 MiB. Larger
-  attachments are rejected with a short explanation.
+- Discord replies can include text and attachments: images ≤ 5 MiB are sent as
+  WhatsApp images, videos and audio ≤ 16 MiB as native video/audio; anything
+  larger (or other file types) is sent as a raw document. Files up to
+  `MAX_UPLOAD_MB` (default 8 MiB; `.env.example` sets 100) are accepted;
+  over-cap files fail with a short explanation.
+- Discord custom emoji (`<:name:id>` static, `<a:name:id>` animated) are
+  downloaded from Discord's CDN at 128 px and sent as real WhatsApp images
+  (`image/png` / `image/gif`), not raw markup. Emoji-only messages send images
+  with no text; text plus emoji uses the cleaned text as the caption on the
+  first image. Failed downloads fall back to `:name:` text. Up to 20 custom
+  emoji occurrences per message are fetched; duplicates are kept.
+- Direct Discord CDN image/GIF links in message text
+  (`https://cdn.discordapp.com/attachments/...` or
+  `https://media.discordapp.net/attachments/...`, up to 4 per message) are
+  downloaded at original size, sent as attachments, and removed from the
+  caption. If download fails, the link stays as text.
+- Normal Discord GIF/image attachments and CDN links keep their original bytes.
 - The bridge reacts ⏳ while sending, then ✅ on success or ❌ plus a short reply
   with the error on failure.
 - Echoes of bridge-sent WhatsApp messages are suppressed, so a Discord reply
@@ -64,8 +82,10 @@ a channel webhook do the mirroring. No Discord client plugin is needed: Sunbird
 
 **Not bridged (by design):** message edits/deletes/reactions, polls (placeholder
 only), locations/contact cards (placeholder only), calls, WhatsApp statuses,
-newsletters, broadcast lists, group membership/system events, and Discord
-stickers. Multi-user setups are not supported.
+newsletters, broadcast lists, group membership/system events, Discord stickers,
+and embed-only content such as Discord's GIF-picker embed (normal GIF
+attachments and direct Discord CDN image links are bridged). Multi-user setups
+are not supported.
 
 ---
 
@@ -137,7 +157,7 @@ Copy-Item .env.example .env
 | `WHATSAPP_DB_PATH` | no | `data/whatsapp.db` | WhatsApp linked-device session store (owned by `whatsapp-rust`). |
 | `BRIDGE_DB_PATH` | no | `data/bridge.db` | Bridge mapping DB: chats ↔ threads, Discord ↔ WhatsApp message IDs, quote contexts. |
 | `ANY_MESSAGE_IN_THREAD` | no | `false` | `false`: only Discord replies to bridged messages are sent. `true`: every message you post in a bridged thread is sent. |
-| `MAX_UPLOAD_MB` | no | `8` | Max size of WhatsApp media mirrored to Discord, in MiB (1–500). |
+| `MAX_UPLOAD_MB` | no | `8` | Max attachment/media size in MiB, applied in both directions (WhatsApp media mirrored to Discord; Discord attachments, CDN image links and custom emoji sent to WhatsApp). Whole number ≥ 1. `.env.example` sets `100`. |
 | `RUST_LOG` | no | `info` | Log verbosity: `error`, `warn`, `info`, `debug`, `trace`. |
 
 `.env`, `data/`, and `target/` are gitignored. `data/whatsapp.db` holds your
@@ -245,12 +265,24 @@ WhatsApp phone ⇄ whatsapp-rust linked device
 - **Quote line**: `> ↪ **Sender:** excerpt` (sender ≤ 48 chars, excerpt ≤ 120
   chars, single line). On WhatsApp this is a real quoted reply, not a text
   prefix — the original message ID and quote context are stored in `messages`.
-- **Media limits (WhatsApp → Discord)**: `MAX_UPLOAD_MB` (default 8 MiB, kept
-  under Discord's default 10 MiB upload limit). Over the limit → text +
-  `[media too large: <kind>, <size>]`; download failure → `[media unavailable]`.
-- **Media limits (Discord → WhatsApp)**: images ≤ 5 MiB go as WhatsApp images,
-  video/audio ≤ 16 MiB as video/audio, everything else (and any larger file) as
-  a document up to 100 MiB. Files above 100 MiB are rejected before sending.
+- **Media limits (WhatsApp → Discord)**: `MAX_UPLOAD_MB` (default 8 MiB). Over
+  the limit → text + `[media too large: <kind>, <size>]`; download failure →
+  `[media unavailable]`. Discord's own server upload limit still applies.
+- **Media limits (Discord → WhatsApp)**: `MAX_UPLOAD_MB` (default 8 MiB) caps
+  all downloads. Within it, images ≤ 5 MiB go as WhatsApp images, video/audio
+  ≤ 16 MiB as video/audio, and everything else (including larger files) as a
+  raw document. Files over `MAX_UPLOAD_MB` are rejected with a ❌ note.
+- **HD replacement**: a WhatsApp HD image/video child message is detected by its
+  `messageAssociation` (`HD_IMAGE_DUAL_UPLOAD`, `HD_VIDEO_DUAL_UPLOAD`,
+  `HEVC_VIDEO_DUAL_UPLOAD`) and `parentMessageKey`. After the HD post succeeds,
+  the earlier standard-quality Discord post is deleted (the standard post is
+  kept if HD fails).
+- **Discord emoji and CDN links**: custom emoji tags are parsed before sending
+  and fetched at 128 px from `cdn.discordapp.com/emojis/<id>`. Eligible Discord
+  CDN image links in content are fetched only from the two allowlisted HTTPS
+  hosts under `/attachments/` with an image extension; redirects are disabled.
+  Attachments are downloaded in order: normal Discord attachments, fetched CDN
+  links, then custom emoji images. The caption goes on the first attachment.
 
 ### Using it from Discord (Sunbird, Equicord, vanilla)
 
@@ -340,8 +372,8 @@ The bridge only forwards a message when all are true:
 
 **Reaction is ❌ and a short note is posted**
 That Discord reply could not be sent to WhatsApp. Common causes:
-- attachment over the size limit (image > 5 MiB or video/audio > 16 MiB is sent
-  as a document if ≤ 100 MiB; > 100 MiB is rejected);
+- attachment over `MAX_UPLOAD_MB` (default 8 MiB); images over 5 MiB and
+  video/audio over 16 MiB are still sent as documents while within the cap;
 - attachment download failed (expired/inaccessible CDN URL, network error);
 - the message has only text-less content such as a Discord sticker;
 - WhatsApp send/upload failed (network or session issue; see logs).
@@ -363,9 +395,11 @@ threads remain in Discord until you delete them). If a thread is deleted in
 Discord, the next message recreates it automatically.
 
 **Media too large placeholders**
-WhatsApp → Discord honors `MAX_UPLOAD_MB` (default 8). Raise it only if your
-Discord server's upload limit allows (boosted servers); Discord's default is
-10 MiB. Discord → WhatsApp limits (5 / 16 / 100 MiB) are fixed.
+`MAX_UPLOAD_MB` (default 8; `.env.example` sets 100) is the single cap both ways. WhatsApp → Discord
+still needs your Discord server's upload limit to allow the file (boosted
+servers allow more; unboosted servers are lower). Discord → WhatsApp routing
+limits (5 MiB image, 16 MiB video/audio) only choose native media versus raw
+document; the actual limit is `MAX_UPLOAD_MB`.
 
 **Windows: `cargo` works but `cargo clippy` complains about rustc 1.86 / MSRV**
 The project needs Rust 1.95+. Make sure the `cargo`/`rustc` on PATH is the new
@@ -392,7 +426,10 @@ files on first run; make sure no other process locks `data/whatsapp.db`.
   while running. Messages from before installation are not fetched retroactively;
   recently offloaded messages may arrive after linking per WhatsApp's sync.
 - **No edits/deletes/reactions/polls sync**; media download/send failures become
-  placeholders or ❌ notes as described.
+  placeholders or ❌ notes as described. Discord embed-only media (such as GIF
+  picker embeds) is not bridged yet.
+- **Memory**: attachments are buffered in memory while bridging, so a file near
+  `MAX_UPLOAD_MB` can use several times its size in RAM during download/upload.
 - **Single owner, single bridge channel**: designed for one person and one
   Discord server channel. It is not multi-tenant and has no slash commands or
   auto-start service.
@@ -417,7 +454,7 @@ src/
   main.rs           init, task wiring, graceful shutdown
   config.rs         .env loading and validation
   state.rs          bridge.db schema, caches, echo dedupe
-  format.rs         name sanitizing, chunking, quote lines, mention escaping, filenames
+  format.rs         name sanitizing, chunking, quote lines, mention escaping, filenames, emoji/CDN parsing
   whatsapp.rs       WhatsApp bot, QR pairing, inbound normalize, send worker
   discord/
     mod.rs          serenity client, EventHandler, permission checks, webhook ensure

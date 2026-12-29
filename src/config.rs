@@ -37,15 +37,7 @@ impl Config {
         let bridge_db_path = env_or("BRIDGE_DB_PATH", "data/bridge.db");
         let any_message_in_thread = parse_bool("ANY_MESSAGE_IN_THREAD", false)?;
 
-        let max_upload_mb: u64 = match optional("MAX_UPLOAD_MB") {
-            Some(raw) => raw
-                .parse()
-                .with_context(|| format!("MAX_UPLOAD_MB must be a whole number, got {raw:?}"))?,
-            None => 8,
-        };
-        if max_upload_mb == 0 || max_upload_mb > 500 {
-            bail!("MAX_UPLOAD_MB must be between 1 and 500 (got {max_upload_mb})");
-        }
+        let max_upload_bytes = parse_max_upload_bytes(optional("MAX_UPLOAD_MB").as_deref())?;
 
         Ok(Self {
             discord_token,
@@ -54,7 +46,7 @@ impl Config {
             whatsapp_db_path: PathBuf::from(whatsapp_db_path),
             bridge_db_path: PathBuf::from(bridge_db_path),
             any_message_in_thread,
-            max_upload_bytes: max_upload_mb * 1024 * 1024,
+            max_upload_bytes,
         })
     }
 
@@ -105,5 +97,45 @@ fn parse_bool(key: &str, default: bool) -> Result<bool> {
             "0" | "false" | "no" | "off" => Ok(false),
             _ => bail!("{key} must be true or false, got {raw:?}"),
         },
+    }
+}
+
+const DEFAULT_MAX_UPLOAD_MB: u64 = 8;
+
+fn parse_max_upload_bytes(raw: Option<&str>) -> Result<u64> {
+    let raw = raw.map(str::trim).filter(|s| !s.is_empty());
+    let mb: u64 = match raw {
+        Some(raw) => raw
+            .parse()
+            .with_context(|| format!("MAX_UPLOAD_MB must be a whole number, got {raw:?}"))?,
+        None => DEFAULT_MAX_UPLOAD_MB,
+    };
+    if mb == 0 {
+        bail!("MAX_UPLOAD_MB must be at least 1 (got 0)");
+    }
+    mb.checked_mul(1024 * 1024)
+        .with_context(|| format!("MAX_UPLOAD_MB is too large: {mb}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn max_upload_parsing_and_limits() {
+        assert_eq!(parse_max_upload_bytes(None).unwrap(), 8 * 1024 * 1024);
+        assert_eq!(parse_max_upload_bytes(Some("")).unwrap(), 8 * 1024 * 1024);
+        assert_eq!(
+            parse_max_upload_bytes(Some("100")).unwrap(),
+            100 * 1024 * 1024
+        );
+        assert_eq!(parse_max_upload_bytes(Some("1")).unwrap(), 1024 * 1024);
+        assert_eq!(
+            parse_max_upload_bytes(Some("499")).unwrap(),
+            499 * 1024 * 1024
+        );
+        assert!(parse_max_upload_bytes(Some("0")).is_err());
+        assert!(parse_max_upload_bytes(Some("abc")).is_err());
+        assert!(parse_max_upload_bytes(Some("99999999999999999")).is_err());
     }
 }

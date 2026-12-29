@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 use whatsapp_rust::prelude::Jid;
 use whatsapp_rust::wacore_binary::JidExt;
 
@@ -8,6 +10,8 @@ pub const CHUNK_MAX: usize = 1900;
 pub const FALLBACK_THREAD_NAME: &str = "WhatsApp chat";
 pub const FALLBACK_USERNAME: &str = "WhatsApp";
 pub const SELF_USERNAME: &str = "You (WhatsApp)";
+pub const MAX_CUSTOM_EMOJIS: usize = 20;
+pub const MAX_DISCORD_MEDIA_LINKS: usize = 4;
 
 /// Collapse all whitespace (including newlines/tabs) into single spaces.
 pub fn single_line(input: &str) -> String {
@@ -294,6 +298,323 @@ pub fn human_size(bytes: u64) -> String {
     }
 }
 
+/// A Discord custom emoji (`<:name:id>` or `<a:name:id>`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CustomEmoji {
+    pub name: String,
+    pub id: u64,
+    pub animated: bool,
+}
+
+impl CustomEmoji {
+    pub fn cdn_url(&self) -> String {
+        format!(
+            "https://cdn.discordapp.com/emojis/{}.{}?size=128",
+            self.id,
+            self.extension()
+        )
+    }
+
+    pub fn mime(&self) -> &'static str {
+        if self.animated {
+            "image/gif"
+        } else {
+            "image/png"
+        }
+    }
+
+    pub fn extension(&self) -> &'static str {
+        if self.animated { "gif" } else { "png" }
+    }
+
+    pub fn filename(&self) -> String {
+        let safe = sanitize_filename(&self.name, "emoji");
+        clamp_filename(&format!("emoji_{safe}.{}", self.extension()), 100)
+    }
+
+    pub fn fallback_text(&self) -> String {
+        format!(":{}:", self.name)
+    }
+}
+
+/// A valid custom emoji found in Discord message content, with its byte span.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmojiToken {
+    pub span: Range<usize>,
+    pub emoji: CustomEmoji,
+}
+
+/// An eligible Discord CDN image link found in message content.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CdnLinkToken {
+    pub span: Range<usize>,
+    pub url: String,
+    pub mime: &'static str,
+}
+
+impl CdnLinkToken {
+    pub fn filename(&self) -> String {
+        let path = self
+            .url
+            .split(['?', '#'])
+            .next()
+            .unwrap_or(self.url.as_str());
+        let raw = path.rsplit('/').next().unwrap_or("image");
+        let fallback = format!("discord_image.{}", ext_from_mime(Some(self.mime), "img"));
+        clamp_filename(&sanitize_filename(raw, &fallback), 120)
+    }
+}
+
+/// Parse a custom emoji tag starting at byte 0 of `input`.
+#[allow(clippy::type_complexity)]
+pub fn parse_custom_emoji_at(input: &str) -> Option<(CustomEmoji, usize)> {
+    let rest = input.strip_prefix('<')?;
+    let (animated, rest) = if let Some(r) = rest.strip_prefix("a:") {
+        (true, r)
+    } else {
+        (false, rest.strip_prefix(':')?)
+    };
+    let colon = rest.find(':')?;
+    let name = &rest[..colon];
+    if name.is_empty()
+        || name.len() > 64
+        || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return None;
+    }
+    let after_name = &rest[colon + 1..];
+    let gt = after_name.find('>')?;
+    let id_str = &after_name[..gt];
+    if id_str.is_empty() || id_str.len() > 20 || !id_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let id: u64 = id_str.parse().ok()?;
+    if id == 0 {
+        return None;
+    }
+    let consumed = input.len() - after_name[gt + 1..].len();
+    Some((
+        CustomEmoji {
+            name: name.to_string(),
+            id,
+            animated,
+        },
+        consumed,
+    ))
+}
+
+/// Find every valid custom emoji tag in order. Malformed tags are ignored so
+/// they stay untouched in the rendered text.
+pub fn find_custom_emojis(content: &str) -> Vec<EmojiToken> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while let Some(rel) = content[pos..].find('<') {
+        let start = pos + rel;
+        if let Some((emoji, len)) = parse_custom_emoji_at(&content[start..]) {
+            out.push(EmojiToken {
+                span: start..start + len,
+                emoji,
+            });
+            pos = start + len;
+        } else {
+            pos = start + 1;
+        }
+    }
+    out
+}
+
+const CDN_ATTACHMENT_PREFIXES: [&str; 2] = [
+    "https://cdn.discordapp.com/attachments/",
+    "https://media.discordapp.net/attachments/",
+];
+
+fn cdn_image_mime(url: &str) -> Option<&'static str> {
+    let rest = CDN_ATTACHMENT_PREFIXES
+        .iter()
+        .find_map(|prefix| url.strip_prefix(prefix))?;
+    let path = rest.split(['?', '#']).next().unwrap_or(rest);
+    let mut parts = path.split('/');
+    let channel_id = parts.next()?;
+    let attachment_id = parts.next()?;
+    let filename = parts.next()?;
+    if parts.next().is_some()
+        || channel_id.is_empty()
+        || attachment_id.is_empty()
+        || !channel_id.bytes().all(|b| b.is_ascii_digit())
+        || !attachment_id.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let (stem, ext) = filename.rsplit_once('.')?;
+    if stem.is_empty() {
+        return None;
+    }
+    match ext.to_ascii_lowercase().as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        "bmp" => Some("image/bmp"),
+        _ => None,
+    }
+}
+
+fn trim_url_tail(content: &str, start: usize, mut end: usize) -> usize {
+    while end > start {
+        let last = content[start..end]
+            .chars()
+            .next_back()
+            .expect("non-empty url slice");
+        if matches!(last, '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '}') {
+            end -= last.len_utf8();
+        } else {
+            break;
+        }
+    }
+    end
+}
+
+/// Find Discord CDN image/GIF attachment URLs in content. Only HTTPS links on
+/// `cdn.discordapp.com` / `media.discordapp.net` under `/attachments/` with an
+/// image extension are eligible. `<url>` wrappers are included in the span.
+pub fn find_discord_image_links(content: &str) -> Vec<CdnLinkToken> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while let Some(rel) = content[pos..].find("https://") {
+        let start = pos + rel;
+        let raw_end = content[start..]
+            .char_indices()
+            .find(|(_, ch)| ch.is_whitespace() || matches!(*ch, '<' | '>' | '"' | '\'' | '`'))
+            .map(|(off, _)| start + off)
+            .unwrap_or(content.len());
+        let url_end = trim_url_tail(content, start, raw_end);
+        if url_end > start {
+            let url = &content[start..url_end];
+            if let Some(mime) = cdn_image_mime(url) {
+                let mut span_start = start;
+                let mut span_end = url_end;
+                if content[..start].ends_with('<') && content[url_end..].starts_with('>') {
+                    span_start -= 1;
+                    span_end += 1;
+                }
+                out.push(CdnLinkToken {
+                    span: span_start..span_end,
+                    url: url.to_string(),
+                    mime,
+                });
+            }
+        }
+        pos = raw_end.max(start + "https://".len());
+    }
+    out
+}
+
+/// Clean one line after token removals. Returns `None` when removals emptied
+/// the line. Whitespace is collapsed only next to a removal; untouched text
+/// keeps its indentation and spacing.
+fn cleanup_removed_line(line: &str, removed: char) -> Option<String> {
+    if !line.contains(removed) {
+        return Some(line.to_string());
+    }
+    let chars: Vec<char> = line.chars().collect();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] != removed {
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        let mut had_space = false;
+        let mut j = i;
+        while j < chars.len() && (chars[j] == removed || chars[j] == ' ' || chars[j] == '\t') {
+            if chars[j] != removed {
+                had_space = true;
+            }
+            j += 1;
+        }
+        let trimmed = out.trim_end_matches([' ', '\t']).len();
+        if trimmed != out.len() {
+            had_space = true;
+        }
+        out.truncate(trimmed);
+        let left_exists = !out.is_empty();
+        let right_exists = j < chars.len();
+        if left_exists && right_exists && had_space {
+            out.push(' ');
+        }
+        i = j;
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
+/// Tidy text after removing Discord tokens: drop lines emptied by removals,
+/// collapse whitespace only around removed tokens, and trim leading/trailing
+/// blank lines. Untouched formatting stays verbatim.
+fn tidy_content(raw: &str, removed: char) -> String {
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let mut lines: Vec<String> = normalized
+        .split('\n')
+        .filter_map(|line| cleanup_removed_line(line, removed))
+        .collect();
+    while lines.first().is_some_and(|line| line.trim().is_empty()) {
+        lines.remove(0);
+    }
+    while lines.last().is_some_and(|line| line.trim().is_empty()) {
+        lines.pop();
+    }
+    lines.join("\n")
+}
+
+/// Rebuild Discord message content after fetching tokens.
+///
+/// Forwarded emoji tags and forwarded CDN links are removed. Emoji tags that
+/// were not forwarded (over the cap or failed) become `:name:` text. Unforwarded
+/// links stay verbatim. Returns an empty string when nothing visible remains.
+pub fn render_discord_content(
+    content: &str,
+    emojis: &[EmojiToken],
+    forwarded_emojis: &[bool],
+    links: &[CdnLinkToken],
+    forwarded_links: &[bool],
+) -> String {
+    let removed = (0xE000u32..=0xF8FF)
+        .filter_map(char::from_u32)
+        .find(|c| !content.contains(*c))
+        .unwrap_or('\u{FFFC}');
+
+    let mut edits: Vec<(Range<usize>, Option<String>)> = Vec::new();
+    for (token, forwarded) in emojis.iter().zip(forwarded_emojis) {
+        if *forwarded {
+            edits.push((token.span.clone(), None));
+        } else {
+            edits.push((token.span.clone(), Some(token.emoji.fallback_text())));
+        }
+    }
+    for (token, forwarded) in links.iter().zip(forwarded_links) {
+        if *forwarded {
+            edits.push((token.span.clone(), None));
+        }
+    }
+    edits.sort_by_key(|(span, _)| span.start);
+
+    let mut out = String::with_capacity(content.len());
+    let mut cursor = 0usize;
+    for (span, replacement) in edits {
+        if span.start < cursor || span.end > content.len() {
+            continue;
+        }
+        out.push_str(&content[cursor..span.start]);
+        match replacement {
+            Some(text) => out.push_str(&text),
+            None => out.push(removed),
+        }
+        cursor = span.end;
+    }
+    out.push_str(&content[cursor..]);
+    tidy_content(&out, removed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -397,5 +718,175 @@ mod tests {
             clamp_filename("averyveryverylongname", 8).chars().count(),
             8
         );
+    }
+
+    #[test]
+    fn custom_emoji_parsing_and_cdn_urls() {
+        let e = CustomEmoji {
+            name: "party_blob".to_string(),
+            id: 123456789012345678,
+            animated: false,
+        };
+        assert_eq!(
+            e.cdn_url(),
+            "https://cdn.discordapp.com/emojis/123456789012345678.png?size=128"
+        );
+        assert_eq!(e.mime(), "image/png");
+        assert_eq!(e.filename(), "emoji_party_blob.png");
+        assert_eq!(e.fallback_text(), ":party_blob:");
+
+        let a = CustomEmoji {
+            name: "spin".to_string(),
+            id: 42,
+            animated: true,
+        };
+        assert_eq!(
+            a.cdn_url(),
+            "https://cdn.discordapp.com/emojis/42.gif?size=128"
+        );
+        assert_eq!(a.mime(), "image/gif");
+        assert_eq!(a.filename(), "emoji_spin.gif");
+
+        let content =
+            "hi <:party_blob:123456789012345678> <a:spin:42> 🎉 <:bad> <:x:abc> <a:y:0> <:z:7";
+        let found = find_custom_emojis(content);
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].emoji, e);
+        assert_eq!(
+            &content[found[0].span.clone()],
+            "<:party_blob:123456789012345678>"
+        );
+        assert_eq!(found[1].emoji, a);
+        assert_eq!(&content[found[1].span.clone()], "<a:spin:42>");
+
+        let dup = find_custom_emojis("<:a:1><:a:1>");
+        assert_eq!(dup.len(), 2);
+        assert_eq!(dup[0].emoji, dup[1].emoji);
+    }
+
+    #[test]
+    fn content_rendering_for_emoji_and_links() {
+        let content =
+            "Hi <:a:1> and <:b:2> https://cdn.discordapp.com/attachments/11/22/cat.png?ex=1";
+        let emojis = find_custom_emojis(content);
+        let links = find_discord_image_links(content);
+        assert_eq!(emojis.len(), 2);
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].mime, "image/png");
+        assert_eq!(links[0].filename(), "cat.png");
+
+        let cleaned = render_discord_content(content, &emojis, &[true, true], &links, &[true]);
+        assert_eq!(cleaned, "Hi and");
+
+        let fallback = render_discord_content(content, &emojis, &[true, false], &links, &[false]);
+        assert_eq!(
+            fallback,
+            "Hi and :b: https://cdn.discordapp.com/attachments/11/22/cat.png?ex=1"
+        );
+
+        let only_content = "<:a:1> <:b:2>";
+        let only_tokens = find_custom_emojis(only_content);
+        let emoji_only =
+            render_discord_content(only_content, &only_tokens, &[true, true], &[], &[]);
+        assert_eq!(emoji_only, "");
+
+        let one = "<:a:1>";
+        let one_token = find_custom_emojis(one);
+        let failed_only = render_discord_content(one, &one_token, &[false], &[], &[]);
+        assert_eq!(failed_only, ":a:");
+
+        let malformed = "<:bad> <:x:abc>";
+        assert_eq!(
+            render_discord_content(malformed, &find_custom_emojis(malformed), &[], &[], &[]),
+            malformed
+        );
+        let unicode = "hello 🎉 <:a:1>";
+        let e = find_custom_emojis(unicode);
+        assert_eq!(
+            render_discord_content(unicode, &e, &[true], &[], &[]),
+            "hello 🎉"
+        );
+    }
+
+    #[test]
+    fn cdn_link_filtering_and_spans() {
+        let ok1 = "https://cdn.discordapp.com/attachments/111/222/photo.JPG?ex=1&is=2&hm=3";
+        let ok2 = "https://media.discordapp.net/attachments/333/444/anim.gif";
+        let bad_host = "https://evil.example/attachments/111/222/x.png";
+        let bad_path = "https://cdn.discordapp.com/emojis/123.png";
+        let bad_ext = "https://cdn.discordapp.com/attachments/111/222/file.txt";
+        let bad_scheme = "http://cdn.discordapp.com/attachments/111/222/x.png";
+        let content = format!("a {ok1}, {bad_host} <{ok2}> {bad_path} {bad_ext} {bad_scheme} end");
+        let links = find_discord_image_links(&content);
+        assert_eq!(links.len(), 2);
+        assert_eq!(&content[links[0].span.clone()], ok1);
+        assert_eq!(links[0].mime, "image/jpeg");
+        assert_eq!(links[0].filename(), "photo.JPG");
+        assert_eq!(&content[links[1].span.clone()], format!("<{ok2}>"));
+        assert_eq!(links[1].mime, "image/gif");
+        assert_eq!(links[1].url, ok2);
+
+        let cleaned = render_discord_content(&content, &[], &[], &links, &[true, true]);
+        assert_eq!(
+            cleaned,
+            format!("a , {bad_host} {bad_path} {bad_ext} {bad_scheme} end")
+        );
+    }
+
+    #[test]
+    fn content_cleanup_preserves_untouched_formatting() {
+        let content =
+            "```\n  fn main() {\n    let x = 1;    // keep\n  }\n```\n<:a:1>\n<:b:2> tail";
+        let emojis = find_custom_emojis(content);
+        let cleaned = render_discord_content(content, &emojis, &[true, true], &[], &[]);
+        assert_eq!(
+            cleaned,
+            "```\n  fn main() {\n    let x = 1;    // keep\n  }\n```\ntail"
+        );
+
+        let spaces = "hello      world <:a:1>";
+        let tokens = find_custom_emojis(spaces);
+        assert_eq!(
+            render_discord_content(spaces, &tokens, &[true], &[], &[]),
+            "hello      world"
+        );
+
+        let link_only = "line\nhttps://cdn.discordapp.com/attachments/1/2/x.png\nnext";
+        let links = find_discord_image_links(link_only);
+        assert_eq!(
+            render_discord_content(link_only, &[], &[], &links, &[true]),
+            "line\nnext"
+        );
+    }
+
+    #[test]
+    fn emoji_and_link_caps_keep_extras_visible() {
+        let emoji_content: String = (0..25)
+            .map(|i| format!("<:e{i}:{}>", i + 1))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let emojis = find_custom_emojis(&emoji_content);
+        assert_eq!(emojis.len(), 25);
+        let mut forwarded = vec![false; emojis.len()];
+        forwarded[..MAX_CUSTOM_EMOJIS].fill(true);
+        let cleaned = render_discord_content(&emoji_content, &emojis, &forwarded, &[], &[]);
+        assert_eq!(
+            cleaned,
+            (MAX_CUSTOM_EMOJIS..25)
+                .map(|i| format!(":e{i}:"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+
+        let link_content: String = (0..5)
+            .map(|i| format!("https://cdn.discordapp.com/attachments/1/2/p{i}.png"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let links = find_discord_image_links(&link_content);
+        assert_eq!(links.len(), 5);
+        let mut forwarded = vec![false; links.len()];
+        forwarded[..MAX_DISCORD_MEDIA_LINKS].fill(true);
+        let cleaned = render_discord_content(&link_content, &[], &[], &links, &forwarded);
+        assert_eq!(cleaned, "https://cdn.discordapp.com/attachments/1/2/p4.png");
     }
 }

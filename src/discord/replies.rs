@@ -2,7 +2,6 @@
 //! forwarded through the WhatsApp send worker and acknowledged with reactions.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use serenity::all::{Attachment, Http, Message, ReactionType};
 use tokio::sync::{mpsc, oneshot};
@@ -17,13 +16,10 @@ const THINKING: &str = "⏳";
 const DONE: &str = "✅";
 const FAILED: &str = "❌";
 
-/// WhatsApp media size limits when uploading media that came from Discord.
+/// Native-media routing thresholds for Discord files sent to WhatsApp.
+/// Larger images/video/audio go out as documents; they are not rejected here.
 const IMAGE_LIMIT: u64 = 5 * 1024 * 1024;
 const AUDIO_VIDEO_LIMIT: u64 = 16 * 1024 * 1024;
-const DOCUMENT_LIMIT: u64 = 100 * 1024 * 1024;
-
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
 
 struct ReplyTarget {
     chat_jid: Jid,
@@ -135,8 +131,8 @@ fn attachment_mime(att: &Attachment) -> String {
 /// Choose the WhatsApp message type for an attachment.
 ///
 /// Images up to 5 MiB, video/audio up to 16 MiB go out as their native media
-/// type; anything else (or anything larger) goes out as a document up to
-/// 100 MiB. Documents above 100 MiB are rejected before sending.
+/// type; anything else (or anything larger) goes out as a raw document. The
+/// shared `MAX_UPLOAD_MB` cap is enforced while downloading.
 fn choose_kind(mime: &str, size: u64) -> OutAttachmentKind {
     let lower = mime.to_ascii_lowercase();
     if lower.starts_with("image/") && size <= IMAGE_LIMIT {
@@ -150,8 +146,8 @@ fn choose_kind(mime: &str, size: u64) -> OutAttachmentKind {
     }
 }
 
-fn too_large_message(name: &str, size: Option<u64>) -> String {
-    let limit = format::human_size(DOCUMENT_LIMIT);
+fn too_large_message(name: &str, size: Option<u64>, limit: u64) -> String {
+    let limit = format::human_size(limit);
     match size {
         Some(s) => format!(
             "attachment too large: {name} ({}); limit {limit}",
@@ -161,17 +157,24 @@ fn too_large_message(name: &str, size: Option<u64>) -> String {
     }
 }
 
-/// Stream a Discord attachment into memory, enforcing the 100 MiB hard cap
-/// even if the declared size is missing or wrong.
-async fn download_attachment(http: &reqwest::Client, att: &Attachment) -> Result<Vec<u8>, String> {
-    let name = att.filename.as_str();
-    let declared = att.size as u64;
-    if declared > DOCUMENT_LIMIT {
-        return Err(too_large_message(name, Some(declared)));
+/// Download a URL into memory, enforcing `limit` while streaming even if the
+/// declared size is missing or wrong. Shared by Discord attachments, CDN image
+/// links and custom emoji.
+async fn download_limited(
+    http: &reqwest::Client,
+    url: &str,
+    name: &str,
+    declared: Option<u64>,
+    limit: u64,
+) -> Result<Vec<u8>, String> {
+    if let Some(size) = declared {
+        if size > limit {
+            return Err(too_large_message(name, Some(size), limit));
+        }
     }
 
     let mut resp = http
-        .get(&att.url)
+        .get(url)
         .send()
         .await
         .map_err(|e| format!("failed to download {name}: {e}"))?;
@@ -182,19 +185,20 @@ async fn download_attachment(http: &reqwest::Client, att: &Attachment) -> Result
         ));
     }
     if let Some(len) = resp.content_length() {
-        if len > DOCUMENT_LIMIT {
-            return Err(too_large_message(name, Some(len)));
+        if len > limit {
+            return Err(too_large_message(name, Some(len), limit));
         }
     }
 
-    let mut data: Vec<u8> = Vec::with_capacity(declared.min(8 * 1024 * 1024) as usize);
+    let initial = declared.unwrap_or(0).min(8 * 1024 * 1024) as usize;
+    let mut data: Vec<u8> = Vec::with_capacity(initial);
     while let Some(chunk) = resp
         .chunk()
         .await
         .map_err(|e| format!("failed to download {name}: {e}"))?
     {
-        if data.len() as u64 + chunk.len() as u64 > DOCUMENT_LIMIT {
-            return Err(too_large_message(name, None));
+        if data.len() as u64 + chunk.len() as u64 > limit {
+            return Err(too_large_message(name, None, limit));
         }
         data.extend_from_slice(&chunk);
     }
@@ -265,16 +269,20 @@ pub async fn handle_owner_message(
     // Mark the message as in progress; reaction failures are never fatal.
     react(http.as_ref(), &msg, THINKING).await;
 
-    let text = {
-        let t = msg.content.trim();
-        if t.is_empty() {
-            None
-        } else {
-            Some(t.to_string())
-        }
-    };
+    let content = msg.content.as_str();
+    let emoji_tokens = format::find_custom_emojis(content);
+    let link_tokens = format::find_discord_image_links(content);
 
-    if text.is_none() && msg.attachments.is_empty() {
+    if !msg.embeds.is_empty() {
+        log::debug!(
+            "Discord message {} carries {} embed(s): {:?}",
+            msg.id,
+            msg.embeds.len(),
+            msg.embeds
+        );
+    }
+
+    if content.trim().is_empty() && msg.attachments.is_empty() {
         let note = "message has no text or attachments (stickers are not bridged)";
         log::info!(
             "Discord -> WhatsApp [{}] rejected Discord message {}: {note}",
@@ -285,76 +293,167 @@ pub async fn handle_owner_message(
         return Ok(());
     }
 
+    let limit = state.cfg.max_upload_bytes;
+
     // Download and validate every attachment before sending anything, so a
     // rejected attachment never leaves a half-sent WhatsApp message behind.
-    let mut attachments = Vec::with_capacity(msg.attachments.len());
-    if !msg.attachments.is_empty() {
-        let client = match reqwest::Client::builder()
-            .connect_timeout(CONNECT_TIMEOUT)
-            .timeout(DOWNLOAD_TIMEOUT)
-            .user_agent(concat!(
-                "whatsapp-discord-bridge/",
-                env!("CARGO_PKG_VERSION")
-            ))
-            .build()
+    let mut attachments = Vec::new();
+    for att in &msg.attachments {
+        let data = match download_limited(
+            &state.http,
+            &att.url,
+            &att.filename,
+            Some(att.size as u64),
+            limit,
+        )
+        .await
         {
-            Ok(c) => c,
-            Err(e) => {
-                let note = format!("could not create HTTP client: {e}");
-                log::warn!("Discord -> WhatsApp [{}]: {note}", target.chat_jid_str);
-                fail(http.as_ref(), &msg, &note).await;
-                return Ok(());
-            }
-        };
-
-        for att in &msg.attachments {
-            let data = match download_attachment(&client, att).await {
-                Ok(d) => d,
-                Err(note) => {
-                    log::warn!(
-                        "Discord -> WhatsApp [{}] rejected attachment of Discord message {}: {note}",
-                        target.chat_jid_str,
-                        msg.id
-                    );
-                    fail(http.as_ref(), &msg, &note).await;
-                    return Ok(());
-                }
-            };
-            if data.is_empty() {
-                let note = format!(
-                    "attachment '{}' is empty",
-                    format::sanitize_filename(&att.filename, "attachment")
-                );
+            Ok(d) => d,
+            Err(note) => {
                 log::warn!(
-                    "Discord -> WhatsApp [{}] rejected Discord message {}: {note}",
+                    "Discord -> WhatsApp [{}] rejected attachment of Discord message {}: {note}",
                     target.chat_jid_str,
                     msg.id
                 );
                 fail(http.as_ref(), &msg, &note).await;
                 return Ok(());
             }
-
-            let mime = attachment_mime(att);
-            let size = data.len() as u64;
-            let kind = choose_kind(&mime, size);
-            let fallback = format!("attachment.{}", format::ext_from_mime(Some(&mime), "bin"));
-            let filename =
-                format::clamp_filename(&format::sanitize_filename(&att.filename, &fallback), 120);
-            log::debug!(
-                "Discord attachment {} ({}, {} bytes) -> {:?}",
-                att.filename,
-                mime,
-                size,
-                kind
+        };
+        if data.is_empty() {
+            let note = format!(
+                "attachment '{}' is empty",
+                format::sanitize_filename(&att.filename, "attachment")
             );
-            attachments.push(OutAttachment {
-                kind,
-                filename,
-                mimetype: Some(mime),
-                data,
-            });
+            log::warn!(
+                "Discord -> WhatsApp [{}] rejected Discord message {}: {note}",
+                target.chat_jid_str,
+                msg.id
+            );
+            fail(http.as_ref(), &msg, &note).await;
+            return Ok(());
+        }
+
+        let mime = attachment_mime(att);
+        let size = data.len() as u64;
+        let kind = choose_kind(&mime, size);
+        let fallback = format!("attachment.{}", format::ext_from_mime(Some(&mime), "bin"));
+        let filename =
+            format::clamp_filename(&format::sanitize_filename(&att.filename, &fallback), 120);
+        log::debug!(
+            "Discord attachment {} ({}, {} bytes) -> {:?}",
+            att.filename,
+            mime,
+            size,
+            kind
+        );
+        attachments.push(OutAttachment {
+            kind,
+            filename,
+            mimetype: Some(mime),
+            data,
+        });
+    }
+
+    // Discord CDN image/GIF links in content: first few eligible links are
+    // fetched; failures stay in the caption as text.
+    let mut link_forwarded = vec![false; link_tokens.len()];
+    for (i, token) in link_tokens
+        .iter()
+        .take(format::MAX_DISCORD_MEDIA_LINKS)
+        .enumerate()
+    {
+        let name = token.filename();
+        match download_limited(&state.http, &token.url, &name, None, limit).await {
+            Ok(data) if !data.is_empty() => {
+                let size = data.len() as u64;
+                let kind = choose_kind(token.mime, size);
+                log::debug!(
+                    "Discord CDN link {} ({}, {} bytes) -> {:?}",
+                    token.url,
+                    token.mime,
+                    size,
+                    kind
+                );
+                attachments.push(OutAttachment {
+                    kind,
+                    filename: name,
+                    mimetype: Some(token.mime.to_string()),
+                    data,
+                });
+                link_forwarded[i] = true;
+            }
+            Ok(_) => {
+                log::debug!(
+                    "Discord CDN link {} returned empty data; leaving as text",
+                    token.url
+                )
+            }
+            Err(note) => {
+                log::debug!(
+                    "Discord CDN link {} not forwarded ({note}); leaving as text",
+                    token.url
+                )
+            }
         }
     }
+
+    // Discord custom emoji: first few valid tags are fetched. Success becomes
+    // an image attachment; failure or over-cap becomes `:name:` text.
+    let mut emoji_forwarded = vec![false; emoji_tokens.len()];
+    for (i, token) in emoji_tokens
+        .iter()
+        .take(format::MAX_CUSTOM_EMOJIS)
+        .enumerate()
+    {
+        let emoji = &token.emoji;
+        let name = emoji.filename();
+        match download_limited(&state.http, &emoji.cdn_url(), &name, None, limit).await {
+            Ok(data) if !data.is_empty() => {
+                let size = data.len() as u64;
+                let kind = choose_kind(emoji.mime(), size);
+                log::debug!(
+                    "Discord custom emoji :{}: ({}, {} bytes) -> {:?}",
+                    emoji.name,
+                    emoji.mime(),
+                    size,
+                    kind
+                );
+                attachments.push(OutAttachment {
+                    kind,
+                    filename: name,
+                    mimetype: Some(emoji.mime().to_string()),
+                    data,
+                });
+                emoji_forwarded[i] = true;
+            }
+            Ok(_) => {
+                log::debug!(
+                    "Discord custom emoji :{}: returned empty data; using text fallback",
+                    emoji.name
+                )
+            }
+            Err(note) => {
+                log::debug!(
+                    "Discord custom emoji :{}: not forwarded ({note}); using text fallback",
+                    emoji.name
+                )
+            }
+        }
+    }
+
+    let cleaned = format::render_discord_content(
+        content,
+        &emoji_tokens,
+        &emoji_forwarded,
+        &link_tokens,
+        &link_forwarded,
+    );
+    let text = if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    };
+    let attachment_count = attachments.len();
 
     let (reply_tx, reply_rx) = oneshot::channel();
     let outbound = WaOutbound {
@@ -400,7 +499,7 @@ pub async fn handle_owner_message(
                 target.chat_jid_str,
                 sent.wa_message_id,
                 msg.id,
-                msg.attachments.len()
+                attachment_count
             );
             Ok(())
         }
@@ -462,9 +561,10 @@ mod tests {
 
     #[test]
     fn oversize_note_stays_short() {
-        let note = too_large_message("big.mov", Some(150 * MIB));
+        let note = too_large_message("big.mov", Some(150 * MIB), 100 * MIB);
         assert!(note.contains("150.0 MB"));
         assert!(note.contains("100.0 MB"));
-        assert!(too_large_message("big.mov", None).contains("exceeds"));
+        assert!(too_large_message("big.mov", None, 100 * MIB).contains("exceeds"));
+        assert!(too_large_message("huge.bin", Some(200 * MIB), 50 * MIB).contains("50.0 MB"));
     }
 }

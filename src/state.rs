@@ -34,6 +34,8 @@ const ECHO_TTL: Duration = Duration::from_secs(10 * 60);
 const AVATAR_OK_TTL: Duration = Duration::from_secs(6 * 60 * 60);
 const AVATAR_MISS_TTL: Duration = Duration::from_secs(10 * 60);
 const PUSH_NAME_CAP: usize = 5000;
+const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const HTTP_TIMEOUT: Duration = Duration::from_secs(300);
 
 pub fn now_unix() -> i64 {
     SystemTime::now()
@@ -67,6 +69,9 @@ struct AvatarEntry {
 /// Shared runtime state: config, bridge SQLite database, caches and dedupe maps.
 pub struct BridgeState {
     pub cfg: Config,
+    /// Shared HTTP client for Discord attachments, CDN links and custom emoji.
+    /// Redirects are disabled so downloads cannot leave the validated host.
+    pub http: reqwest::Client,
     db: Mutex<Connection>,
     /// Single incoming webhook used to post WhatsApp messages into Discord threads.
     pub webhook: tokio::sync::Mutex<Option<Webhook>>,
@@ -89,9 +94,20 @@ impl BridgeState {
         }
         let conn = open_db(&cfg.bridge_db_path)
             .with_context(|| format!("opening bridge DB {}", cfg.bridge_db_path.display()))?;
+        let http = reqwest::Client::builder()
+            .connect_timeout(HTTP_CONNECT_TIMEOUT)
+            .timeout(HTTP_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent(concat!(
+                "whatsapp-discord-bridge/",
+                env!("CARGO_PKG_VERSION")
+            ))
+            .build()
+            .context("building shared HTTP client")?;
 
         Ok(Self {
             cfg,
+            http,
             db: Mutex::new(conn),
             webhook: tokio::sync::Mutex::new(None),
             expected_echoes: Mutex::new(HashMap::new()),
@@ -223,6 +239,37 @@ impl BridgeState {
                 None
             }
         }
+    }
+
+    /// Find the latest Discord message ID posted for a WhatsApp message ID.
+    pub fn get_discord_message_id_by_wa_id(&self, wa_message_id: &str) -> Option<String> {
+        let conn = self.db();
+        let res = conn
+            .query_row(
+                "SELECT discord_message_id FROM messages WHERE wa_message_id = ?1 ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                params![wa_message_id],
+                |row| row.get(0),
+            )
+            .optional();
+        match res {
+            Ok(id) => id,
+            Err(e) => {
+                log::error!(
+                    "bridge DB: failed to read Discord message for WA id {wa_message_id}: {e}"
+                );
+                None
+            }
+        }
+    }
+
+    pub fn delete_message(&self, discord_message_id: &str) -> Result<()> {
+        let conn = self.db();
+        conn.execute(
+            "DELETE FROM messages WHERE discord_message_id = ?1",
+            params![discord_message_id],
+        )
+        .context("delete message mapping")?;
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -442,6 +489,17 @@ mod tests {
         assert!(!state.is_outbound_wa_message("w-in"));
         assert_eq!(state.get_message_by_wa_id("w-in").unwrap().direction, "in");
         assert!(state.get_message("missing").is_none());
+
+        state
+            .record_message("d-parent", "w-parent", jid, "in", None)
+            .unwrap();
+        assert_eq!(
+            state.get_discord_message_id_by_wa_id("w-parent").as_deref(),
+            Some("d-parent")
+        );
+        state.delete_message("d-parent").unwrap();
+        assert!(state.get_message("d-parent").is_none());
+        assert!(state.get_discord_message_id_by_wa_id("w-parent").is_none());
 
         assert!(!state.take_expected_echo("echo-1"));
         state.expect_echo("echo-1");

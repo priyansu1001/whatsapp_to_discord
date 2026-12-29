@@ -6,7 +6,7 @@ use std::time::Duration;
 use anyhow::{Context as _, Result, bail};
 use serenity::all::{
     AutoArchiveDuration, Channel, ChannelId, ChannelType, CreateAllowedMentions, CreateAttachment,
-    CreateThread, EditThread, ExecuteWebhook, Http,
+    CreateThread, EditThread, ExecuteWebhook, Http, MessageId,
 };
 use tokio::sync::mpsc;
 use whatsapp_rust::download::{
@@ -175,6 +175,45 @@ fn classify_payload(base: &wa::Message) -> Payload<'_> {
         return Payload::Text(base.text_content());
     }
     Payload::Empty
+}
+
+/// WhatsApp HD media is a dual upload: the standard-quality message arrives
+/// first, then an HD copy wrapped with `messageAssociation` and a
+/// `parentMessageKey` pointing back to it. Return that parent WhatsApp ID when
+/// this message is an HD replacement child.
+fn hd_parent_wa_id(message: &wa::Message) -> Option<String> {
+    use wa::message_association::AssociationType;
+
+    let base = message.get_base_message();
+    for candidate in [message, base] {
+        let Some(ctx) = candidate.message_context_info.as_option() else {
+            continue;
+        };
+        let Some(assoc) = ctx.message_association.as_option() else {
+            continue;
+        };
+        let is_hd = matches!(
+            assoc.association_type,
+            Some(
+                AssociationType::HD_IMAGE_DUAL_UPLOAD
+                    | AssociationType::HD_VIDEO_DUAL_UPLOAD
+                    | AssociationType::HEVC_VIDEO_DUAL_UPLOAD
+            )
+        );
+        if !is_hd {
+            continue;
+        }
+        if let Some(id) = assoc
+            .parent_message_key
+            .as_option()
+            .and_then(|key| key.id.as_deref())
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        {
+            return Some(id.to_string());
+        }
+    }
+    None
 }
 
 fn media_attachment_filename(m: &MediaRef<'_>) -> String {
@@ -641,7 +680,7 @@ async fn render_media(
     chat_jid_str: &str,
     body_parts: &mut Vec<String>,
     attachment: &mut Option<(Vec<u8>, String)>,
-) {
+) -> bool {
     let limit = state.cfg.max_upload_bytes;
     let kind = m.kind;
 
@@ -659,7 +698,7 @@ async fn render_media(
                 kind.label(),
                 format::human_size(declared)
             ));
-            return;
+            return false;
         }
     }
 
@@ -673,6 +712,7 @@ async fn render_media(
                     kind.label(),
                     format::human_size(size)
                 ));
+                false
             } else if data.is_empty() {
                 log::warn!(
                     "downloaded empty {} media from {}",
@@ -680,6 +720,7 @@ async fn render_media(
                     chat_jid_str
                 );
                 body_parts.push("[media unavailable]".to_string());
+                false
             } else {
                 let filename = media_attachment_filename(&m);
                 log::debug!(
@@ -690,6 +731,7 @@ async fn render_media(
                     chat_jid_str
                 );
                 *attachment = Some((data, filename));
+                true
             }
         }
         Err(ClientDownloadError::ResourcePolicy(DownloadPolicyError::LimitExceeded { .. }))
@@ -707,6 +749,7 @@ async fn render_media(
                 kind.label(),
                 format::human_size(limit)
             ));
+            false
         }
         Err(e) => {
             log::warn!(
@@ -715,7 +758,82 @@ async fn render_media(
                 chat_jid_str
             );
             body_parts.push("[media unavailable]".to_string());
+            false
         }
+    }
+}
+
+/// Remove the earlier standard-quality Discord post once its HD replacement has
+/// been uploaded, and forget the old mapping so quotes target the HD message.
+async fn supersede_sd_parent(
+    state: &Arc<BridgeState>,
+    http: &Arc<Http>,
+    thread_id: ChannelId,
+    parent_wa_id: &str,
+    chat_jid_str: &str,
+) {
+    let Some(parent_discord_id) = state.get_discord_message_id_by_wa_id(parent_wa_id) else {
+        log::debug!(
+            "HD replacement in [{}]: no Discord mapping for parent WA message {}",
+            chat_jid_str,
+            parent_wa_id
+        );
+        return;
+    };
+    let parent_id: u64 = match parent_discord_id.parse() {
+        Ok(id) => id,
+        Err(_) => {
+            log::warn!(
+                "HD replacement in [{}]: invalid Discord message id {:?} for parent WA message {}",
+                chat_jid_str,
+                parent_discord_id,
+                parent_wa_id
+            );
+            return;
+        }
+    };
+    let webhook = match ensure_webhook(state, http).await {
+        Ok(w) => w,
+        Err(e) => {
+            log::warn!(
+                "HD replacement in [{}]: could not load webhook to delete parent Discord message {}: {e:#}",
+                chat_jid_str,
+                parent_id
+            );
+            return;
+        }
+    };
+    match webhook
+        .delete_message(http.as_ref(), Some(thread_id), MessageId::new(parent_id))
+        .await
+    {
+        Ok(()) => log::info!(
+            "HD replacement in [{}]: deleted standard-quality Discord message {} (parent WA message {})",
+            chat_jid_str,
+            parent_id,
+            parent_wa_id
+        ),
+        Err(e) if discord_error_code(&e) == Some(10008) => log::debug!(
+            "HD replacement in [{}]: parent Discord message {} was already deleted",
+            chat_jid_str,
+            parent_id
+        ),
+        Err(e) => {
+            log::warn!(
+                "HD replacement in [{}]: failed to delete parent Discord message {}: {e}",
+                chat_jid_str,
+                parent_id
+            );
+            return;
+        }
+    }
+
+    if let Err(e) = state.delete_message(&parent_discord_id) {
+        log::warn!(
+            "HD replacement in [{}]: failed to remove parent mapping {}: {e:#}",
+            chat_jid_str,
+            parent_discord_id
+        );
     }
 }
 
@@ -813,6 +931,7 @@ async fn handle_inbound(
     let push_name = info.push_name.trim().to_string();
     let sender = &info.source.sender;
 
+    let hd_parent = hd_parent_wa_id(&message);
     let base = message.get_base_message();
     let payload = classify_payload(base);
     if matches!(payload, Payload::Empty) {
@@ -848,6 +967,7 @@ async fn handle_inbound(
 
     let mut body_parts: Vec<String> = Vec::new();
     let mut attachment: Option<(Vec<u8>, String)> = None;
+    let mut media_delivered = false;
     match payload {
         Payload::Text(text) => {
             if let Some(t) = text {
@@ -865,7 +985,7 @@ async fn handle_inbound(
                     body_parts.push(cap.to_string());
                 }
             }
-            render_media(
+            media_delivered = render_media(
                 state,
                 client,
                 m,
@@ -1013,6 +1133,12 @@ async fn handle_inbound(
                     }
                 }
             }
+        }
+    }
+
+    if media_delivered {
+        if let Some(parent_wa_id) = hd_parent.as_deref() {
+            supersede_sd_parent(state, http, thread_id, parent_wa_id, &chat_jid_str).await;
         }
     }
 
@@ -1291,5 +1417,69 @@ mod tests {
 
         drop(state);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn hd_context(
+        kind: wa::message_association::AssociationType,
+        parent_id: Option<&str>,
+    ) -> wa::MessageContextInfo {
+        let mut key = wa::MessageKey::default();
+        key.id = parent_id.map(str::to_string);
+        let mut assoc = wa::MessageAssociation::default();
+        assoc.association_type = Some(kind);
+        assoc.parent_message_key = MessageField::some(key);
+        let mut ctx = wa::MessageContextInfo::default();
+        ctx.message_association = MessageField::some(assoc);
+        ctx
+    }
+
+    #[test]
+    fn hd_association_detection() {
+        use wa::message_association::AssociationType;
+
+        // Wrapped child: association lives on the outer message.
+        let mut inner = wa::Message::default();
+        inner.image_message = MessageField::some(wa::message::ImageMessage::default());
+        let mut outer = wa::Message::default();
+        outer.message_context_info = MessageField::some(hd_context(
+            AssociationType::HD_IMAGE_DUAL_UPLOAD,
+            Some("PARENT-IMG"),
+        ));
+        let mut wrapper = wa::message::FutureProofMessage::default();
+        wrapper.message = MessageField::some(inner);
+        outer.associated_child_message = MessageField::some(wrapper);
+        assert_eq!(hd_parent_wa_id(&outer).as_deref(), Some("PARENT-IMG"));
+        assert!(outer.get_base_message().image_message.is_set());
+
+        // Association carried on the base message itself.
+        let mut video = wa::Message::default();
+        video.video_message = MessageField::some(wa::message::VideoMessage::default());
+        video.message_context_info = MessageField::some(hd_context(
+            AssociationType::HD_VIDEO_DUAL_UPLOAD,
+            Some(" PARENT-VID "),
+        ));
+        assert_eq!(hd_parent_wa_id(&video).as_deref(), Some("PARENT-VID"));
+
+        let mut hevc = wa::Message::default();
+        hevc.message_context_info = MessageField::some(hd_context(
+            AssociationType::HEVC_VIDEO_DUAL_UPLOAD,
+            Some("PARENT-HEVC"),
+        ));
+        assert_eq!(hd_parent_wa_id(&hevc).as_deref(), Some("PARENT-HEVC"));
+
+        // Other associations and missing parent ids are not HD children.
+        let mut album = wa::Message::default();
+        album.message_context_info = MessageField::some(hd_context(
+            AssociationType::MEDIA_ALBUM,
+            Some("PARENT-ALBUM"),
+        ));
+        assert!(hd_parent_wa_id(&album).is_none());
+
+        let mut missing = wa::Message::default();
+        missing.message_context_info =
+            MessageField::some(hd_context(AssociationType::HD_IMAGE_DUAL_UPLOAD, None));
+        assert!(hd_parent_wa_id(&missing).is_none());
+
+        assert!(hd_parent_wa_id(&wa::Message::default()).is_none());
     }
 }
