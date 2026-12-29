@@ -62,18 +62,22 @@ a channel webhook do the mirroring. No Discord client plugin is needed: Sunbird
   larger (or other file types) is sent as a raw document. Files up to
   `MAX_UPLOAD_MB` (default 8 MiB; `.env.example` sets 100) are accepted;
   over-cap files fail with a short explanation.
-- Discord custom emoji (`<:name:id>` static, `<a:name:id>` animated) are
-  downloaded from Discord's CDN at 128 px and sent as real WhatsApp images
-  (`image/png` / `image/gif`), not raw markup. Emoji-only messages send images
-  with no text; text plus emoji uses the cleaned text as the caption on the
-  first image. Failed downloads fall back to `:name:` text. Up to 20 custom
-  emoji occurrences per message are fetched; duplicates are kept.
+- Discord custom emoji (`<:name:id>` and `<a:name:id>`) are downloaded from
+  Discord's CDN as PNG and sent as real WhatsApp images (`image/png`), not raw
+  markup. No bridge-side resizing is applied. Animated custom emoji arrive as
+  static PNG because WhatsApp does not display `image/gif` images. Emoji-only
+  messages send images with no text; text plus emoji uses the cleaned text as
+  the caption on the first image. Failed downloads fall back to `:name:` text.
+  Up to 20 custom emoji occurrences per message are fetched; duplicates are
+  kept.
 - Direct Discord CDN image/GIF links in message text
   (`https://cdn.discordapp.com/attachments/...` or
   `https://media.discordapp.net/attachments/...`, up to 4 per message) are
   downloaded at original size, sent as attachments, and removed from the
   caption. If download fails, the link stays as text.
 - Normal Discord GIF/image attachments and CDN links keep their original bytes.
+- Discord PNG stickers are downloaded from Discord's CDN and sent as WhatsApp
+  images. Animated (APNG/GIF) and Lottie stickers are not bridged yet.
 - The bridge reacts ⏳ while sending, then ✅ on success or ❌ plus a short reply
   with the error on failure.
 - Echoes of bridge-sent WhatsApp messages are suppressed, so a Discord reply
@@ -82,10 +86,10 @@ a channel webhook do the mirroring. No Discord client plugin is needed: Sunbird
 
 **Not bridged (by design):** message edits/deletes/reactions, polls (placeholder
 only), locations/contact cards (placeholder only), calls, WhatsApp statuses,
-newsletters, broadcast lists, group membership/system events, Discord stickers,
-and embed-only content such as Discord's GIF-picker embed (normal GIF
-attachments and direct Discord CDN image links are bridged). Multi-user setups
-are not supported.
+newsletters, broadcast lists, group membership/system events, animated
+(APNG/GIF) and Lottie Discord stickers, and embed-only content such as
+Discord's GIF-picker embed (normal GIF attachments and direct Discord CDN image
+links are bridged). Multi-user setups are not supported.
 
 ---
 
@@ -277,10 +281,13 @@ WhatsApp phone ⇄ whatsapp-rust linked device
   `HEVC_VIDEO_DUAL_UPLOAD`) and `parentMessageKey`. After the HD post succeeds,
   the earlier standard-quality Discord post is deleted (the standard post is
   kept if HD fails).
-- **Discord emoji and CDN links**: custom emoji tags are parsed before sending
-  and fetched at 128 px from `cdn.discordapp.com/emojis/<id>`. Eligible Discord
-  CDN image links in content are fetched only from the two allowlisted HTTPS
-  hosts under `/attachments/` with an image extension; redirects are disabled.
+- **Discord emoji and CDN links**: custom emoji tags (including animated) are
+  parsed before sending and fetched as `.png` from
+  `cdn.discordapp.com/emojis/<id>` without a size query; animated emoji are sent
+  as static PNG because WhatsApp does not display `image/gif` images. Eligible
+  Discord CDN image links in content are fetched only from the two allowlisted
+  HTTPS hosts under `/attachments/` with an image extension; redirects are
+  disabled.
   Attachments are downloaded in order: normal Discord attachments, fetched CDN
   links, then custom emoji images. The caption goes on the first attachment.
 
@@ -375,7 +382,8 @@ That Discord reply could not be sent to WhatsApp. Common causes:
 - attachment over `MAX_UPLOAD_MB` (default 8 MiB); images over 5 MiB and
   video/audio over 16 MiB are still sent as documents while within the cap;
 - attachment download failed (expired/inaccessible CDN URL, network error);
-- the message has only text-less content such as a Discord sticker;
+- the message has only text-less content such as an unsupported (APNG/GIF/Lottie)
+  Discord sticker;
 - WhatsApp send/upload failed (network or session issue; see logs).
 The ❌ note quotes the reason. Fix and reply again — nothing was sent to
 WhatsApp for the failed attempt.

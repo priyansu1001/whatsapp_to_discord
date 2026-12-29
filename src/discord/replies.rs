@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use serenity::all::{Attachment, Http, Message, ReactionType};
+use serenity::all::{Attachment, Http, Message, ReactionType, StickerFormatType, StickerItem};
 use tokio::sync::{mpsc, oneshot};
 use whatsapp_rust::prelude::{Jid, wa};
 use whatsapp_rust::waproto::protobuf::Message as ProtoMessage;
@@ -110,6 +110,14 @@ fn guess_mime_from_filename(filename: &str) -> Option<&'static str> {
         "zip" => "application/zip",
         _ => return None,
     })
+}
+
+fn png_sticker_url(sticker: &StickerItem) -> Option<String> {
+    if matches!(sticker.format_type, StickerFormatType::Png) {
+        sticker.image_url()
+    } else {
+        None
+    }
 }
 
 /// MIME type of a Discord attachment: declared type, else guessed from the
@@ -282,8 +290,12 @@ pub async fn handle_owner_message(
         );
     }
 
-    if content.trim().is_empty() && msg.attachments.is_empty() {
-        let note = "message has no text or attachments (stickers are not bridged)";
+    let has_png_sticker = msg
+        .sticker_items
+        .iter()
+        .any(|sticker| png_sticker_url(sticker).is_some());
+    if content.trim().is_empty() && msg.attachments.is_empty() && !has_png_sticker {
+        let note = "message has no text, attachments, or PNG stickers";
         log::info!(
             "Discord -> WhatsApp [{}] rejected Discord message {}: {note}",
             target.chat_jid_str,
@@ -350,6 +362,51 @@ pub async fn handle_owner_message(
             kind,
             filename,
             mimetype: Some(mime),
+            data,
+        });
+    }
+
+    // Discord PNG stickers: download and send as WhatsApp images.
+    for sticker in &msg.sticker_items {
+        let Some(url) = png_sticker_url(sticker) else {
+            continue;
+        };
+        let safe_name = format::sanitize_filename(&sticker.name, "sticker");
+        let filename = format::clamp_filename(&format!("sticker_{safe_name}.png"), 120);
+        let data = match download_limited(&state.http, &url, &filename, None, limit).await {
+            Ok(data) => data,
+            Err(note) => {
+                log::warn!(
+                    "Discord -> WhatsApp [{}] rejected sticker of Discord message {}: {note}",
+                    target.chat_jid_str,
+                    msg.id
+                );
+                fail(http.as_ref(), &msg, &note).await;
+                return Ok(());
+            }
+        };
+        if data.is_empty() {
+            let note = format!("sticker '{safe_name}' is empty");
+            log::warn!(
+                "Discord -> WhatsApp [{}] rejected Discord message {}: {note}",
+                target.chat_jid_str,
+                msg.id
+            );
+            fail(http.as_ref(), &msg, &note).await;
+            return Ok(());
+        }
+        let size = data.len() as u64;
+        let kind = choose_kind("image/png", size);
+        log::debug!(
+            "Discord sticker {} (image/png, {} bytes) -> {:?}",
+            sticker.name,
+            size,
+            kind
+        );
+        attachments.push(OutAttachment {
+            kind,
+            filename,
+            mimetype: Some("image/png".to_string()),
             data,
         });
     }
@@ -547,6 +604,28 @@ mod tests {
         );
         assert_eq!(guess_mime_from_filename("voice.OGG"), Some("audio/ogg"));
         assert_eq!(guess_mime_from_filename("archive.unknown"), None);
+    }
+
+    #[test]
+    fn png_stickers_only() {
+        let png: StickerItem = serde_json::from_value(serde_json::json!({
+            "id": "42",
+            "name": "wave",
+            "format_type": 1
+        }))
+        .unwrap();
+        assert_eq!(
+            png_sticker_url(&png).as_deref(),
+            Some("https://cdn.discordapp.com/stickers/42.png")
+        );
+
+        let gif: StickerItem = serde_json::from_value(serde_json::json!({
+            "id": "43",
+            "name": "spin",
+            "format_type": 4
+        }))
+        .unwrap();
+        assert_eq!(png_sticker_url(&gif), None);
     }
 
     #[test]

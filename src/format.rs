@@ -303,33 +303,20 @@ pub fn human_size(bytes: u64) -> String {
 pub struct CustomEmoji {
     pub name: String,
     pub id: u64,
-    pub animated: bool,
 }
 
 impl CustomEmoji {
     pub fn cdn_url(&self) -> String {
-        format!(
-            "https://cdn.discordapp.com/emojis/{}.{}?size=128",
-            self.id,
-            self.extension()
-        )
+        format!("https://cdn.discordapp.com/emojis/{}.png", self.id)
     }
 
     pub fn mime(&self) -> &'static str {
-        if self.animated {
-            "image/gif"
-        } else {
-            "image/png"
-        }
-    }
-
-    pub fn extension(&self) -> &'static str {
-        if self.animated { "gif" } else { "png" }
+        "image/png"
     }
 
     pub fn filename(&self) -> String {
         let safe = sanitize_filename(&self.name, "emoji");
-        clamp_filename(&format!("emoji_{safe}.{}", self.extension()), 100)
+        clamp_filename(&format!("emoji_{safe}.png"), 100)
     }
 
     pub fn fallback_text(&self) -> String {
@@ -369,11 +356,7 @@ impl CdnLinkToken {
 #[allow(clippy::type_complexity)]
 pub fn parse_custom_emoji_at(input: &str) -> Option<(CustomEmoji, usize)> {
     let rest = input.strip_prefix('<')?;
-    let (animated, rest) = if let Some(r) = rest.strip_prefix("a:") {
-        (true, r)
-    } else {
-        (false, rest.strip_prefix(':')?)
-    };
+    let rest = rest.strip_prefix("a:").or_else(|| rest.strip_prefix(':'))?;
     let colon = rest.find(':')?;
     let name = &rest[..colon];
     if name.is_empty()
@@ -397,7 +380,6 @@ pub fn parse_custom_emoji_at(input: &str) -> Option<(CustomEmoji, usize)> {
         CustomEmoji {
             name: name.to_string(),
             id,
-            animated,
         },
         consumed,
     ))
@@ -725,11 +707,10 @@ mod tests {
         let e = CustomEmoji {
             name: "party_blob".to_string(),
             id: 123456789012345678,
-            animated: false,
         };
         assert_eq!(
             e.cdn_url(),
-            "https://cdn.discordapp.com/emojis/123456789012345678.png?size=128"
+            "https://cdn.discordapp.com/emojis/123456789012345678.png"
         );
         assert_eq!(e.mime(), "image/png");
         assert_eq!(e.filename(), "emoji_party_blob.png");
@@ -738,14 +719,10 @@ mod tests {
         let a = CustomEmoji {
             name: "spin".to_string(),
             id: 42,
-            animated: true,
         };
-        assert_eq!(
-            a.cdn_url(),
-            "https://cdn.discordapp.com/emojis/42.gif?size=128"
-        );
-        assert_eq!(a.mime(), "image/gif");
-        assert_eq!(a.filename(), "emoji_spin.gif");
+        assert_eq!(a.cdn_url(), "https://cdn.discordapp.com/emojis/42.png");
+        assert_eq!(a.mime(), "image/png");
+        assert_eq!(a.filename(), "emoji_spin.png");
 
         let content =
             "hi <:party_blob:123456789012345678> <a:spin:42> 🎉 <:bad> <:x:abc> <a:y:0> <:z:7";
