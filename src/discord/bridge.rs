@@ -177,11 +177,11 @@ fn classify_payload(base: &wa::Message) -> Payload<'_> {
     Payload::Empty
 }
 
-/// WhatsApp HD media is a dual upload: the standard-quality message arrives
-/// first, then an HD copy wrapped with `messageAssociation` and a
-/// `parentMessageKey` pointing back to it. Return that parent WhatsApp ID when
-/// this message is an HD replacement child.
-fn hd_parent_wa_id(message: &wa::Message) -> Option<String> {
+/// WhatsApp HD and Original quality media are dual uploads: the standard-quality
+/// message arrives first, then an upgraded copy wrapped with
+/// `messageAssociation` and a `parentMessageKey` pointing back to it. Return
+/// that parent WhatsApp ID when this message is a quality-replacement child.
+fn dual_upload_parent_wa_id(message: &wa::Message) -> Option<String> {
     use wa::message_association::AssociationType;
 
     let base = message.get_base_message();
@@ -192,15 +192,17 @@ fn hd_parent_wa_id(message: &wa::Message) -> Option<String> {
         let Some(assoc) = ctx.message_association.as_option() else {
             continue;
         };
-        let is_hd = matches!(
+        let is_dual_upload = matches!(
             assoc.association_type,
             Some(
                 AssociationType::HD_IMAGE_DUAL_UPLOAD
                     | AssociationType::HD_VIDEO_DUAL_UPLOAD
                     | AssociationType::HEVC_VIDEO_DUAL_UPLOAD
+                    | AssociationType::ORIGINAL_IMAGE_DUAL_UPLOAD
+                    | AssociationType::ORIGINAL_VIDEO_DUAL_UPLOAD
             )
         );
-        if !is_hd {
+        if !is_dual_upload {
             continue;
         }
         if let Some(id) = assoc
@@ -763,76 +765,87 @@ async fn render_media(
     }
 }
 
-/// Remove the earlier standard-quality Discord post once its HD replacement has
-/// been uploaded, and forget the old mapping so quotes target the HD message.
+/// Remove the earlier Discord post once a higher-quality copy (HD or Original)
+/// has been uploaded. Remember the new post under the parent WA ID so a later
+/// quality child (HD then Original) replaces it too.
 async fn supersede_sd_parent(
     state: &Arc<BridgeState>,
     http: &Arc<Http>,
     thread_id: ChannelId,
     parent_wa_id: &str,
     chat_jid_str: &str,
+    replacement_discord_id: &str,
 ) {
-    let Some(parent_discord_id) = state.get_discord_message_id_by_wa_id(parent_wa_id) else {
-        log::debug!(
-            "HD replacement in [{}]: no Discord mapping for parent WA message {}",
-            chat_jid_str,
-            parent_wa_id
-        );
-        return;
-    };
-    let parent_id: u64 = match parent_discord_id.parse() {
-        Ok(id) => id,
-        Err(_) => {
+    let previous_discord_id = state
+        .get_discord_message_id_by_wa_id(parent_wa_id)
+        .or_else(|| state.get_media_replacement(parent_wa_id));
+
+    if let Some(previous_discord_id) = previous_discord_id {
+        let Some(previous_id) = previous_discord_id.parse::<u64>().ok() else {
             log::warn!(
-                "HD replacement in [{}]: invalid Discord message id {:?} for parent WA message {}",
+                "Quality replacement in [{}]: invalid Discord message id {:?} for parent WA message {}",
                 chat_jid_str,
-                parent_discord_id,
+                previous_discord_id,
                 parent_wa_id
             );
             return;
-        }
-    };
-    let webhook = match ensure_webhook(state, http).await {
-        Ok(w) => w,
-        Err(e) => {
-            log::warn!(
-                "HD replacement in [{}]: could not load webhook to delete parent Discord message {}: {e:#}",
+        };
+        let webhook = match ensure_webhook(state, http).await {
+            Ok(w) => w,
+            Err(e) => {
+                log::warn!(
+                    "Quality replacement in [{}]: could not load webhook to delete earlier Discord message {}: {e:#}",
+                    chat_jid_str,
+                    previous_id
+                );
+                return;
+            }
+        };
+        match webhook
+            .delete_message(http.as_ref(), Some(thread_id), MessageId::new(previous_id))
+            .await
+        {
+            Ok(()) => log::info!(
+                "Quality replacement in [{}]: deleted earlier Discord message {} (parent WA message {})",
                 chat_jid_str,
-                parent_id
-            );
-            return;
+                previous_id,
+                parent_wa_id
+            ),
+            Err(e) if discord_error_code(&e) == Some(10008) => log::debug!(
+                "Quality replacement in [{}]: earlier Discord message {} was already deleted",
+                chat_jid_str,
+                previous_id
+            ),
+            Err(e) => {
+                log::warn!(
+                    "Quality replacement in [{}]: failed to delete earlier Discord message {}: {e}",
+                    chat_jid_str,
+                    previous_id
+                );
+                return;
+            }
         }
-    };
-    match webhook
-        .delete_message(http.as_ref(), Some(thread_id), MessageId::new(parent_id))
-        .await
-    {
-        Ok(()) => log::info!(
-            "HD replacement in [{}]: deleted standard-quality Discord message {} (parent WA message {})",
+        if let Err(e) = state.delete_message(&previous_discord_id) {
+            log::warn!(
+                "Quality replacement in [{}]: failed to remove earlier mapping {}: {e:#}",
+                chat_jid_str,
+                previous_discord_id
+            );
+        }
+    } else {
+        log::debug!(
+            "Quality replacement in [{}]: no earlier Discord post for parent WA message {}",
             chat_jid_str,
-            parent_id,
             parent_wa_id
-        ),
-        Err(e) if discord_error_code(&e) == Some(10008) => log::debug!(
-            "HD replacement in [{}]: parent Discord message {} was already deleted",
-            chat_jid_str,
-            parent_id
-        ),
-        Err(e) => {
-            log::warn!(
-                "HD replacement in [{}]: failed to delete parent Discord message {}: {e}",
-                chat_jid_str,
-                parent_id
-            );
-            return;
-        }
+        );
     }
 
-    if let Err(e) = state.delete_message(&parent_discord_id) {
+    if let Err(e) = state.record_media_replacement(parent_wa_id, replacement_discord_id) {
         log::warn!(
-            "HD replacement in [{}]: failed to remove parent mapping {}: {e:#}",
+            "Quality replacement in [{}]: failed to record latest post {} for parent WA message {}: {e:#}",
             chat_jid_str,
-            parent_discord_id
+            replacement_discord_id,
+            parent_wa_id
         );
     }
 }
@@ -931,7 +944,7 @@ async fn handle_inbound(
     let push_name = info.push_name.trim().to_string();
     let sender = &info.source.sender;
 
-    let hd_parent = hd_parent_wa_id(&message);
+    let dual_upload_parent = dual_upload_parent_wa_id(&message);
     let base = message.get_base_message();
     let payload = classify_payload(base);
     if matches!(payload, Payload::Empty) {
@@ -1043,6 +1056,7 @@ async fn handle_inbound(
     let mut recreated_thread = false;
     let mut retried_unarchive = false;
     let mut retried_webhook = false;
+    let mut media_discord_id: Option<String> = None;
 
     for out_msg in &outgoing {
         loop {
@@ -1068,6 +1082,9 @@ async fn handle_inbound(
 
             match webhook.execute(http.as_ref(), true, builder).await {
                 Ok(Some(posted)) => {
+                    if out_msg.file.is_some() {
+                        media_discord_id = Some(posted.id.to_string());
+                    }
                     if let Err(e) = state.record_message(
                         &posted.id.to_string(),
                         info.id.as_str(),
@@ -1137,8 +1154,18 @@ async fn handle_inbound(
     }
 
     if media_delivered {
-        if let Some(parent_wa_id) = hd_parent.as_deref() {
-            supersede_sd_parent(state, http, thread_id, parent_wa_id, &chat_jid_str).await;
+        if let (Some(parent_wa_id), Some(replacement_discord_id)) =
+            (dual_upload_parent.as_deref(), media_discord_id.as_deref())
+        {
+            supersede_sd_parent(
+                state,
+                http,
+                thread_id,
+                parent_wa_id,
+                &chat_jid_str,
+                replacement_discord_id,
+            )
+            .await;
         }
     }
 
@@ -1419,7 +1446,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    fn hd_context(
+    fn dual_upload_context(
         kind: wa::message_association::AssociationType,
         parent_id: Option<&str>,
     ) -> wa::MessageContextInfo {
@@ -1434,52 +1461,85 @@ mod tests {
     }
 
     #[test]
-    fn hd_association_detection() {
+    fn dual_upload_association_detection() {
         use wa::message_association::AssociationType;
 
         // Wrapped child: association lives on the outer message.
         let mut inner = wa::Message::default();
         inner.image_message = MessageField::some(wa::message::ImageMessage::default());
         let mut outer = wa::Message::default();
-        outer.message_context_info = MessageField::some(hd_context(
+        outer.message_context_info = MessageField::some(dual_upload_context(
             AssociationType::HD_IMAGE_DUAL_UPLOAD,
             Some("PARENT-IMG"),
         ));
         let mut wrapper = wa::message::FutureProofMessage::default();
         wrapper.message = MessageField::some(inner);
         outer.associated_child_message = MessageField::some(wrapper);
-        assert_eq!(hd_parent_wa_id(&outer).as_deref(), Some("PARENT-IMG"));
+        assert_eq!(
+            dual_upload_parent_wa_id(&outer).as_deref(),
+            Some("PARENT-IMG")
+        );
         assert!(outer.get_base_message().image_message.is_set());
 
         // Association carried on the base message itself.
         let mut video = wa::Message::default();
         video.video_message = MessageField::some(wa::message::VideoMessage::default());
-        video.message_context_info = MessageField::some(hd_context(
+        video.message_context_info = MessageField::some(dual_upload_context(
             AssociationType::HD_VIDEO_DUAL_UPLOAD,
             Some(" PARENT-VID "),
         ));
-        assert_eq!(hd_parent_wa_id(&video).as_deref(), Some("PARENT-VID"));
+        assert_eq!(
+            dual_upload_parent_wa_id(&video).as_deref(),
+            Some("PARENT-VID")
+        );
 
         let mut hevc = wa::Message::default();
-        hevc.message_context_info = MessageField::some(hd_context(
+        hevc.message_context_info = MessageField::some(dual_upload_context(
             AssociationType::HEVC_VIDEO_DUAL_UPLOAD,
             Some("PARENT-HEVC"),
         ));
-        assert_eq!(hd_parent_wa_id(&hevc).as_deref(), Some("PARENT-HEVC"));
+        assert_eq!(
+            dual_upload_parent_wa_id(&hevc).as_deref(),
+            Some("PARENT-HEVC")
+        );
 
-        // Other associations and missing parent ids are not HD children.
+        let mut original_image = wa::Message::default();
+        original_image.image_message = MessageField::some(wa::message::ImageMessage::default());
+        original_image.message_context_info = MessageField::some(dual_upload_context(
+            AssociationType::ORIGINAL_IMAGE_DUAL_UPLOAD,
+            Some("PARENT-ORIG-IMG"),
+        ));
+        assert_eq!(
+            dual_upload_parent_wa_id(&original_image).as_deref(),
+            Some("PARENT-ORIG-IMG")
+        );
+
+        let mut original_video = wa::Message::default();
+        original_video.video_message = MessageField::some(wa::message::VideoMessage::default());
+        original_video.message_context_info = MessageField::some(dual_upload_context(
+            AssociationType::ORIGINAL_VIDEO_DUAL_UPLOAD,
+            Some("PARENT-ORIG-VID"),
+        ));
+        assert_eq!(
+            dual_upload_parent_wa_id(&original_video).as_deref(),
+            Some("PARENT-ORIG-VID")
+        );
+
+        // Other associations and missing parent ids are not quality replacements.
         let mut album = wa::Message::default();
-        album.message_context_info = MessageField::some(hd_context(
+        album.message_context_info = MessageField::some(dual_upload_context(
             AssociationType::MEDIA_ALBUM,
             Some("PARENT-ALBUM"),
         ));
-        assert!(hd_parent_wa_id(&album).is_none());
+        assert!(dual_upload_parent_wa_id(&album).is_none());
 
         let mut missing = wa::Message::default();
-        missing.message_context_info =
-            MessageField::some(hd_context(AssociationType::HD_IMAGE_DUAL_UPLOAD, None));
-        assert!(hd_parent_wa_id(&missing).is_none());
+        missing.message_context_info = MessageField::some(dual_upload_context(
+            AssociationType::HD_IMAGE_DUAL_UPLOAD,
+            None,
+        ));
+        assert!(dual_upload_parent_wa_id(&missing).is_none());
 
-        assert!(hd_parent_wa_id(&wa::Message::default()).is_none());
+        assert!(dual_upload_parent_wa_id(&wa::Message::default()).is_none());
     }
 }

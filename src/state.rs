@@ -28,6 +28,11 @@ CREATE TABLE IF NOT EXISTS messages (
 );
 CREATE INDEX IF NOT EXISTS idx_messages_wa   ON messages(wa_message_id);
 CREATE INDEX IF NOT EXISTS idx_messages_chat ON messages(chat_jid, created_at);
+CREATE TABLE IF NOT EXISTS media_replacements (
+  parent_wa_id       TEXT PRIMARY KEY,
+  discord_message_id TEXT NOT NULL,
+  updated_at         INTEGER NOT NULL
+);
 "#;
 
 const ECHO_TTL: Duration = Duration::from_secs(10 * 60);
@@ -272,6 +277,49 @@ impl BridgeState {
         Ok(())
     }
 
+    /// Latest Discord post for a WhatsApp media message after quality replacements.
+    pub fn get_media_replacement(&self, parent_wa_id: &str) -> Option<String> {
+        let conn = self.db();
+        let res = conn
+            .query_row(
+                "SELECT discord_message_id FROM media_replacements WHERE parent_wa_id = ?1",
+                params![parent_wa_id],
+                |row| row.get(0),
+            )
+            .optional();
+        match res {
+            Ok(row) => row,
+            Err(e) => {
+                log::error!(
+                    "bridge DB: failed to read media replacement for WA id {parent_wa_id}: {e}"
+                );
+                None
+            }
+        }
+    }
+
+    /// Remember the newest Discord post for a WhatsApp media parent so a later
+    /// quality child (e.g. HD then Original) can replace it too.
+    pub fn record_media_replacement(
+        &self,
+        parent_wa_id: &str,
+        discord_message_id: &str,
+    ) -> Result<()> {
+        let conn = self.db();
+        conn.execute(
+            r#"
+            INSERT INTO media_replacements (parent_wa_id, discord_message_id, updated_at)
+            VALUES (?1, ?2, ?3)
+            ON CONFLICT(parent_wa_id) DO UPDATE SET
+                discord_message_id = excluded.discord_message_id,
+                updated_at         = excluded.updated_at
+            "#,
+            params![parent_wa_id, discord_message_id, now_unix()],
+        )
+        .context("upsert media replacement")?;
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn record_message(
         &self,
@@ -500,6 +548,20 @@ mod tests {
         state.delete_message("d-parent").unwrap();
         assert!(state.get_message("d-parent").is_none());
         assert!(state.get_discord_message_id_by_wa_id("w-parent").is_none());
+
+        assert!(state.get_media_replacement("w-parent").is_none());
+        state.record_media_replacement("w-parent", "d-hd").unwrap();
+        assert_eq!(
+            state.get_media_replacement("w-parent").as_deref(),
+            Some("d-hd")
+        );
+        state
+            .record_media_replacement("w-parent", "d-original")
+            .unwrap();
+        assert_eq!(
+            state.get_media_replacement("w-parent").as_deref(),
+            Some("d-original")
+        );
 
         assert!(!state.take_expected_echo("echo-1"));
         state.expect_echo("echo-1");
