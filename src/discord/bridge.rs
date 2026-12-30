@@ -79,9 +79,26 @@ struct MediaRef<'a> {
     is_voice: bool,
 }
 
+struct LocationPayload<'a> {
+    live: bool,
+    latitude: Option<f64>,
+    longitude: Option<f64>,
+    name: Option<&'a str>,
+    address: Option<&'a str>,
+    comment: Option<&'a str>,
+}
+
+#[derive(Clone, Copy)]
+struct ContactCard<'a> {
+    display_name: Option<&'a str>,
+    vcard: Option<&'a str>,
+}
+
 enum Payload<'a> {
     Text(Option<&'a str>),
     Media(MediaRef<'a>),
+    Location(LocationPayload<'a>),
+    Contacts(Vec<ContactCard<'a>>),
     Placeholder(&'static str),
     Empty,
 }
@@ -162,11 +179,42 @@ fn classify_payload(base: &wa::Message) -> Payload<'_> {
             is_voice: false,
         });
     }
-    if base.location_message.is_set() || base.live_location_message.is_set() {
-        return Payload::Placeholder("[location]");
+    if let Some(m) = base.location_message.as_option() {
+        return Payload::Location(LocationPayload {
+            live: m.is_live == Some(true),
+            latitude: m.degrees_latitude,
+            longitude: m.degrees_longitude,
+            name: m.name.as_deref(),
+            address: m.address.as_deref(),
+            comment: m.comment.as_deref(),
+        });
     }
-    if base.contact_message.is_set() || base.contacts_array_message.is_set() {
-        return Payload::Placeholder("[contact card]");
+    if let Some(m) = base.live_location_message.as_option() {
+        return Payload::Location(LocationPayload {
+            live: true,
+            latitude: m.degrees_latitude,
+            longitude: m.degrees_longitude,
+            name: None,
+            address: None,
+            comment: m.caption.as_deref(),
+        });
+    }
+    if let Some(m) = base.contact_message.as_option() {
+        return Payload::Contacts(vec![ContactCard {
+            display_name: m.display_name.as_deref(),
+            vcard: m.vcard.as_deref(),
+        }]);
+    }
+    if let Some(m) = base.contacts_array_message.as_option() {
+        return Payload::Contacts(
+            m.contacts
+                .iter()
+                .map(|c| ContactCard {
+                    display_name: c.display_name.as_deref(),
+                    vcard: c.vcard.as_deref(),
+                })
+                .collect(),
+        );
     }
     if is_poll(base) {
         return Payload::Placeholder("[poll]");
@@ -858,6 +906,114 @@ struct OutgoingMessage {
 /// Turn the body text (and optional quote line / attachment) into one or more
 /// Discord messages: mentions escaped, body chunked to fit, attachment on the
 /// first chunk only.
+fn render_location(loc: &LocationPayload<'_>) -> String {
+    let (Some(lat), Some(lon)) = (loc.latitude, loc.longitude) else {
+        return "[location]".to_string();
+    };
+    if !lat.is_finite()
+        || !lon.is_finite()
+        || !(-90.0..=90.0).contains(&lat)
+        || !(-180.0..=180.0).contains(&lon)
+    {
+        return "[location]".to_string();
+    }
+    let mut lines = vec![if loc.live {
+        "**Live location**".to_string()
+    } else {
+        "**Location**".to_string()
+    }];
+    for field in [loc.name, loc.address, loc.comment] {
+        if let Some(value) = field.map(str::trim).filter(|v| !v.is_empty()) {
+            lines.push(value.to_string());
+        }
+    }
+    lines.push(format!(
+        "https://www.google.com/maps/search/?api=1&query={lat},{lon}"
+    ));
+    lines.join("\n")
+}
+
+fn parse_vcard(vcard: &str) -> (Option<String>, Vec<String>) {
+    let mut unfolded: Vec<String> = Vec::new();
+    for raw in vcard.lines() {
+        if let Some(cont) = raw.strip_prefix(' ').or_else(|| raw.strip_prefix('\t')) {
+            if let Some(last) = unfolded.last_mut() {
+                last.push_str(cont);
+                continue;
+            }
+        }
+        unfolded.push(raw.to_string());
+    }
+
+    let mut name = None;
+    let mut phones: Vec<String> = Vec::new();
+    for line in unfolded {
+        let Some((property, value)) = line.split_once(':') else {
+            continue;
+        };
+        let prop = property
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .rsplit('.')
+            .next()
+            .unwrap_or("")
+            .trim();
+        if prop.eq_ignore_ascii_case("FN") {
+            let value = value.trim();
+            if name.is_none() && !value.is_empty() {
+                name = Some(value.to_string());
+            }
+        } else if prop.eq_ignore_ascii_case("TEL") {
+            let value = value.trim();
+            let value = if value
+                .get(..4)
+                .is_some_and(|p| p.eq_ignore_ascii_case("tel:"))
+            {
+                value[4..].trim()
+            } else {
+                value
+            };
+            if !value.is_empty() && !phones.iter().any(|p| p.as_str() == value) {
+                phones.push(value.to_string());
+            }
+        }
+    }
+    (name, phones)
+}
+
+fn render_contacts(cards: &[ContactCard<'_>]) -> String {
+    let mut blocks = Vec::new();
+    for card in cards {
+        let (mut name, phones) = parse_vcard(card.vcard.unwrap_or(""));
+        if name.is_none() {
+            name = card
+                .display_name
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+        }
+        if name.is_none() && phones.is_empty() {
+            continue;
+        }
+        let mut lines = Vec::new();
+        if let Some(name) = name {
+            lines.push(name);
+        }
+        lines.extend(phones);
+        blocks.push(lines.join("\n"));
+    }
+    if blocks.is_empty() {
+        return "[contact card]".to_string();
+    }
+    let header = if blocks.len() == 1 {
+        "**Contact**"
+    } else {
+        "**Contacts**"
+    };
+    format!("{header}\n{}", blocks.join("\n\n"))
+}
+
 fn build_outgoing(
     prefix: Option<String>,
     body: String,
@@ -990,6 +1146,8 @@ async fn handle_inbound(
                 }
             }
         }
+        Payload::Location(loc) => body_parts.push(render_location(&loc)),
+        Payload::Contacts(cards) => body_parts.push(render_contacts(&cards)),
         Payload::Placeholder(p) => body_parts.push(p.to_string()),
         Payload::Media(m) => {
             if let Some(cap) = m.caption {
@@ -1220,10 +1378,17 @@ mod tests {
 
         let mut msg = wa::Message::default();
         msg.location_message = MessageField::some(wa::message::LocationMessage::default());
-        assert!(matches!(
-            classify_payload(&msg),
-            Payload::Placeholder("[location]")
-        ));
+        match classify_payload(&msg) {
+            Payload::Location(loc) => assert_eq!(render_location(&loc), "[location]"),
+            _ => panic!("expected location payload"),
+        }
+
+        let mut msg = wa::Message::default();
+        msg.contact_message = MessageField::some(wa::message::ContactMessage::default());
+        match classify_payload(&msg) {
+            Payload::Contacts(cards) => assert_eq!(render_contacts(&cards), "[contact card]"),
+            _ => panic!("expected contacts payload"),
+        }
 
         let mut msg = wa::Message::default();
         msg.image_message = MessageField::some(wa::message::ImageMessage::default());
@@ -1241,6 +1406,122 @@ mod tests {
         let mut msg = wa::Message::default();
         msg.reaction_message = MessageField::some(wa::message::ReactionMessage::default());
         assert!(matches!(classify_payload(&msg), Payload::Empty));
+    }
+
+    #[test]
+    fn locations_render_with_map_link_and_escape_mentions() {
+        let loc = LocationPayload {
+            live: false,
+            latitude: Some(52.52),
+            longitude: Some(13.405),
+            name: Some("  Cafe  "),
+            address: Some("Street 1"),
+            comment: Some("Meet @everyone"),
+        };
+        let rendered = render_location(&loc);
+        assert_eq!(
+            rendered,
+            "**Location**\nCafe\nStreet 1\nMeet @everyone\nhttps://www.google.com/maps/search/?api=1&query=52.52,13.405"
+        );
+        let out = build_outgoing(None, rendered, None);
+        assert!(out[0].content.contains("@\u{200B}everyone"));
+
+        let live = LocationPayload {
+            live: true,
+            latitude: Some(-33.86),
+            longitude: Some(151.2),
+            name: None,
+            address: None,
+            comment: Some("On my way"),
+        };
+        assert_eq!(
+            render_location(&live),
+            "**Live location**\nOn my way\nhttps://www.google.com/maps/search/?api=1&query=-33.86,151.2"
+        );
+
+        for (lat, lon) in [
+            (None, Some(1.0)),
+            (Some(1.0), None),
+            (Some(f64::NAN), Some(1.0)),
+            (Some(91.0), Some(0.0)),
+            (Some(0.0), Some(-181.0)),
+            (Some(f64::INFINITY), Some(0.0)),
+        ] {
+            let bad = LocationPayload {
+                live: false,
+                latitude: lat,
+                longitude: lon,
+                name: loc.name,
+                address: loc.address,
+                comment: loc.comment,
+            };
+            assert_eq!(render_location(&bad), "[location]");
+        }
+    }
+
+    #[test]
+    fn contacts_parse_vcard_folding_and_fallback_to_display_name() {
+        let vcard = "BEGIN:VCARD\nVERSION:3.0\nFN:Bob \n Smith\nTEL;TYPE=WORK:tel:+15550101\nTEL;TYPE=CELL:+15550102\nTEL;TYPE=CELL:+15550102\nEND:VCARD";
+        let card = ContactCard {
+            display_name: Some("Ignored"),
+            vcard: Some(vcard),
+        };
+        assert_eq!(
+            render_contacts(&[card]),
+            "**Contact**\nBob Smith\n+15550101\n+15550102"
+        );
+
+        let fallback = ContactCard {
+            display_name: Some("  Carol  "),
+            vcard: Some("BEGIN:VCARD\nTEL:+15550103\nEND:VCARD"),
+        };
+        assert_eq!(
+            render_contacts(&[fallback]),
+            "**Contact**\nCarol\n+15550103"
+        );
+
+        let only_name = ContactCard {
+            display_name: Some("Dave"),
+            vcard: None,
+        };
+        assert_eq!(render_contacts(&[only_name]), "**Contact**\nDave");
+
+        let empty = ContactCard {
+            display_name: Some("  "),
+            vcard: Some("BEGIN:VCARD\nEND:VCARD"),
+        };
+        assert_eq!(render_contacts(&[empty]), "[contact card]");
+
+        let alice = ContactCard {
+            display_name: None,
+            vcard: Some("BEGIN:VCARD\nFN:Alice\nTEL;TYPE=CELL:+15550100\nEND:VCARD"),
+        };
+        let bob = ContactCard {
+            display_name: Some("Bob"),
+            vcard: None,
+        };
+        assert_eq!(
+            render_contacts(&[alice, bob]),
+            "**Contacts**\nAlice\n+15550100\n\nBob"
+        );
+    }
+
+    #[test]
+    fn contacts_array_message_classifies_all_contacts() {
+        let mut alice = wa::message::ContactMessage::default();
+        alice.display_name = Some("Alice".to_string());
+        alice.vcard = Some("BEGIN:VCARD\nFN:Alice\nEND:VCARD".to_string());
+        let mut array = wa::message::ContactsArrayMessage::default();
+        array.contacts.push(alice);
+        let mut msg = wa::Message::default();
+        msg.contacts_array_message = MessageField::some(array);
+        match classify_payload(&msg) {
+            Payload::Contacts(cards) => {
+                assert_eq!(cards.len(), 1);
+                assert_eq!(render_contacts(&cards), "**Contact**\nAlice");
+            }
+            _ => panic!("expected contacts payload"),
+        }
     }
 
     #[test]

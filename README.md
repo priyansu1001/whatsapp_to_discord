@@ -39,9 +39,15 @@ a channel webhook do the mirroring. No Discord client plugin is needed: Sunbird
   HD copy. The bridge posts the standard copy first, then uploads the HD copy
   at full quality and deletes the standard post after HD succeeds. If HD
   download or upload fails, the standard post stays.
+- Shared locations are posted as text: `**Location**`, optional name, address
+  and comment, then a Google Maps link. Live locations post a one-time snapshot
+  titled `**Live location**` with optional caption and map link. Missing or
+  invalid coordinates fall back to `[location]`.
+- Contact cards are posted as text: `**Contact**` (or `**Contacts**` for
+  multiple contacts), the vCard `FN` name or display name, and phone numbers
+  from vCard `TEL` lines. Unusable contacts fall back to `[contact card]`.
 - Placeholders are posted for things the bridge does not download:
-  `[media too large: …]`, `[media unavailable]`, `[location]`, `[contact card]`,
-  `[poll]`.
+  `[media too large: …]`, `[media unavailable]`, `[poll]`.
 - Mentions in WhatsApp text (`@everyone`, `@here`, `<@…>`, `<@&…>`) are broken
   with zero-width spaces so mirrored messages can never ping anyone; webhook
   `allowed_mentions` is disabled as well.
@@ -85,7 +91,7 @@ a channel webhook do the mirroring. No Discord client plugin is needed: Sunbird
 - Messages sent from your phone appear in the thread once.
 
 **Not bridged (by design):** message edits/deletes/reactions, polls (placeholder
-only), locations/contact cards (placeholder only), calls, WhatsApp statuses,
+only), live location updates, calls, WhatsApp statuses,
 newsletters, broadcast lists, group membership/system events, animated
 (APNG/GIF) and Lottie Discord stickers, and embed-only content such as
 Discord's GIF-picker embed (normal GIF attachments and direct Discord CDN image
@@ -272,6 +278,10 @@ WhatsApp phone ⇄ whatsapp-rust linked device
 - **Media limits (WhatsApp → Discord)**: `MAX_UPLOAD_MB` (default 8 MiB). Over
   the limit → text + `[media too large: <kind>, <size>]`; download failure →
   `[media unavailable]`. Discord's own server upload limit still applies.
+- **Locations and contacts**: static and live locations render a Google Maps
+  search link from latitude/longitude; live locations are snapshots only, with
+  no later update tracking. Contact cards parse vCard `FN` and `TEL` fields
+  (including folded lines), falling back to the message display name.
 - **Media limits (Discord → WhatsApp)**: `MAX_UPLOAD_MB` (default 8 MiB) caps
   all downloads. Within it, images ≤ 5 MiB go as WhatsApp images, video/audio
   ≤ 16 MiB as video/audio, and everything else (including larger files) as a

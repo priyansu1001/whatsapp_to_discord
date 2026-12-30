@@ -41,7 +41,17 @@ Minimal fix: detect is_lottie or ZIP magic, send as sticker.was or placeholder. 
 
 - 1920x1080 image goes as 1600x900 image, so discord also recieves 1600x900 image, what is this whatsapp ?
 
+1. Ready to implement: call notifications
+Plan is agreed in principle, but behavior needs your choice:
+- Ping on incoming ring, missed call, or both?
+- DM calls only, or group calls too?
+- Proposed default: ping owner on ring only, post missed call without ping, DM calls only.
+
 # DONE 
+
+- location
+
+- contacts
 
 - how about removeing the 128x128 size retricktion, i think it interfers with normal images... maybe its ok for emoji to go diff size if want, dont do any size processing
 
